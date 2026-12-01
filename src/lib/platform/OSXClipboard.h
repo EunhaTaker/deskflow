@@ -11,6 +11,8 @@
 #include "deskflow/IClipboard.h"
 
 #include <Carbon/Carbon.h>
+#include <QList>
+#include <QString>
 #include <vector>
 
 class IOSXClipboardConverter;
@@ -19,7 +21,7 @@ class IOSXClipboardConverter;
 class OSXClipboard : public IClipboard
 {
 public:
-  OSXClipboard();
+  explicit OSXClipboard(qsizetype fileLimit = 0);
   virtual ~OSXClipboard();
 
   //! Test if clipboard is owned by deskflow
@@ -35,6 +37,8 @@ public:
   std::string get(Format) const override;
 
   bool synchronize();
+  bool hasFileUrls() const;
+  QList<QString> filePaths() const;
 
 private:
   void clearConverters();
@@ -45,6 +49,7 @@ private:
   mutable Time m_time;
   ConverterList m_converters;
   PasteboardRef m_pboard;
+  qsizetype m_fileLimit;
 };
 
 //! Clipboard format converter interface

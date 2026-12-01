@@ -8,43 +8,74 @@
 
 #include "MSWindowsClipboardTests.h"
 
+#include "arch/Arch.h"
+#include "base/EventQueue.h"
+#include "common/ClipboardFiles.h"
+#include "deskflow/Clipboard.h"
+#include "platform/IMSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
+#include "platform/MSWindowsClipboardFiles.h"
 
+#include <QFile>
+#include <QHash>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QTemporaryDir>
 #include <QtEndian>
+#include <atomic>
+#include <cstdio>
+#include <string_view>
+#include <thread>
 
 void MSWindowsClipboardTests::initTestCase()
 {
   m_log.setFilter(LogLevel::Level::Verbose);
 
-  MSWindowsClipboard clipboard(NULL);
-
+  m_window = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+  QVERIFY(m_window != nullptr);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
-  QVERIFY(clipboard.empty());
+  const bool emptied = clipboard.empty();
+  clipboard.close();
+  QVERIFY(emptied);
 }
 
 void MSWindowsClipboardTests::cleanupTestCase()
 {
-  initTestCase();
+  if (m_window == nullptr) {
+    return;
+  }
+  MSWindowsClipboard clipboard(m_window);
+  if (clipboard.open(0)) {
+    clipboard.emptyUnowned();
+    clipboard.close();
+  }
+  DestroyWindow(m_window);
+}
+
+void MSWindowsClipboardTests::cleanup()
+{
+  CloseClipboard();
 }
 
 void MSWindowsClipboardTests::emptyUnusedClipboard()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
   QVERIFY(clipboard.emptyUnowned());
 }
 
 void MSWindowsClipboardTests::emptyOpenCalled()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
   QVERIFY(clipboard.empty());
 }
 
 void MSWindowsClipboardTests::emptySingleFormat()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
 
   clipboard.add(IClipboard::Format::Text, m_testString);
@@ -54,7 +85,7 @@ void MSWindowsClipboardTests::emptySingleFormat()
 
 void MSWindowsClipboardTests::addValue()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
 
   clipboard.add(IClipboard::Format::Text, m_testString);
@@ -65,7 +96,7 @@ void MSWindowsClipboardTests::replaceValue()
 {
   using enum IClipboard::Format;
 
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
 
   clipboard.add(Text, m_testString);
@@ -76,20 +107,20 @@ void MSWindowsClipboardTests::replaceValue()
 
 void MSWindowsClipboardTests::openTimeIsOne()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(1));
 }
 
 void MSWindowsClipboardTests::closeIsOpen()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(1));
   clipboard.close();
 }
 
 void MSWindowsClipboardTests::getTimeOpenWithNoEmpty()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(1));
   // this behavior is different to that of Clipboard which only
   // returns the value passed into open(t) after empty() is called.
@@ -98,7 +129,7 @@ void MSWindowsClipboardTests::getTimeOpenWithNoEmpty()
 
 void MSWindowsClipboardTests::getTimeOpenAndEmpty()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(1));
   QVERIFY(clipboard.empty());
   QCOMPARE(clipboard.getTime(), 1);
@@ -106,7 +137,7 @@ void MSWindowsClipboardTests::getTimeOpenAndEmpty()
 
 void MSWindowsClipboardTests::has_withFormatAdded()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
   QVERIFY(clipboard.empty());
 
@@ -116,7 +147,7 @@ void MSWindowsClipboardTests::has_withFormatAdded()
 
 void MSWindowsClipboardTests::has_withNoFormatAdded()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
   QVERIFY(clipboard.empty());
   QCOMPARE(clipboard.get(IClipboard::Format::Text), "");
@@ -124,7 +155,7 @@ void MSWindowsClipboardTests::has_withNoFormatAdded()
 
 void MSWindowsClipboardTests::getNonEmptyText()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
   QVERIFY(clipboard.empty());
 
@@ -134,7 +165,7 @@ void MSWindowsClipboardTests::getNonEmptyText()
 
 void MSWindowsClipboardTests::isOwnedByDeskflow()
 {
-  MSWindowsClipboard clipboard(NULL);
+  MSWindowsClipboard clipboard(m_window);
   QVERIFY(clipboard.open(0));
   QVERIFY(clipboard.isOwnedByDeskflow());
 }
@@ -198,4 +229,136 @@ void MSWindowsClipboardTests::preservesHealthyMacV5Bitmap()
   GlobalFree(handle);
 }
 
-QTEST_MAIN(MSWindowsClipboardTests)
+void MSWindowsClipboardTests::publishesPngUnderBothNativeNames()
+{
+  class ClipboardWrites final : public IMSWindowsClipboardFacade
+  {
+  public:
+    void write(HANDLE data, UINT format) override
+    {
+      const auto *pixels = static_cast<const char *>(GlobalLock(data));
+      if (pixels != nullptr) {
+        bytes.insert(format, QByteArray(pixels, static_cast<qsizetype>(GlobalSize(data))));
+        GlobalUnlock(data);
+      }
+      GlobalFree(data);
+    }
+
+    QHash<UINT, QByteArray> bytes;
+  };
+
+  ClipboardWrites writes;
+  MSWindowsClipboard clipboard(nullptr);
+  clipboard.setFacade(writes);
+  const auto png =
+      QByteArray::fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg==");
+  clipboard.add(IClipboard::Format::PNG, png.toStdString());
+
+  QCOMPARE(writes.bytes.value(RegisterClipboardFormatW(L"PNG")), png);
+  QCOMPARE(writes.bytes.value(RegisterClipboardFormatW(L"image/png")), png);
+}
+
+void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt_data()
+{
+  QTest::addColumn<bool>("files");
+  QTest::newRow("PNG") << false;
+  QTest::newRow("file") << true;
+}
+
+void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt()
+{
+  QFETCH(bool, files);
+  Arch arch;
+  arch.init();
+  EventQueue events;
+  auto endpoint = std::make_shared<ClipboardPasteEndpoint>(&events, this);
+
+  const std::string expected = "deferred media bytes";
+  const QTemporaryDir directory;
+  std::string payload = expected;
+  if (files) {
+    QVERIFY(directory.isValid());
+    QFile file(directory.filePath(QStringLiteral("sample.txt")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(expected.data(), expected.size()), expected.size());
+    file.close();
+    payload = ClipboardFiles::pack({file.fileName()}, 1024);
+    QVERIFY(!payload.empty());
+  }
+  Clipboard clipboard;
+  clipboard.open(0);
+  clipboard.add(files ? IClipboard::Format::Files : IClipboard::Format::PNG, payload);
+  clipboard.close();
+  ClipboardPasteStore store;
+  store.offer(clipboard, kClipboardClipboard, 1024);
+  const auto offer = ClipboardOffer::read(&clipboard);
+  QVERIFY(offer.token != 0);
+
+  std::atomic<int> requests = 0;
+  events.addHandler(EventTypes::ClipboardPasteRequested, this, [&](const Event &event) {
+    const auto &request = static_cast<ClipboardPasteEvent *>(event.getDataObject())->request;
+    ++requests;
+    request->complete(store.get(request->token()));
+  });
+  std::thread core([&] { events.loop(); });
+  const auto stop = qScopeGuard([&] {
+    endpoint->close();
+    events.addEvent(Event(EventTypes::Quit));
+    core.join();
+  });
+  events.waitForReady();
+
+  MSWindowsClipboard::installOffer(&clipboard, offer, endpoint);
+  const UINT format = files ? CF_HDROP : RegisterClipboardFormatW(L"PNG");
+  QTRY_VERIFY(MSWindowsClipboard::ownsOffer() && IsClipboardFormatAvailable(format));
+  QCOMPARE(requests.load(), 0);
+
+  QProcess reader;
+  reader.start(QCoreApplication::applicationFilePath(),
+               {QStringLiteral("--read-deferred-clipboard"), files ? QStringLiteral("files") : QStringLiteral("png")});
+  QVERIFY(reader.waitForStarted());
+  QTRY_COMPARE(reader.state(), QProcess::NotRunning);
+  QVERIFY2(reader.exitCode() == 0, reader.readAllStandardError().constData());
+  QCOMPARE(requests.load(), 1);
+  QCOMPARE(reader.readAllStandardOutput().toStdString(), expected);
+}
+
+int main(int argc, char **argv)
+{
+  if (argc == 3 && std::string_view(argv[1]) == "--read-deferred-clipboard") {
+    const bool files = std::string_view(argv[2]) == "files";
+    if (!OpenClipboard(nullptr)) {
+      std::fprintf(stderr, "OpenClipboard: %lu\n", GetLastError());
+      return 1;
+    }
+    const auto close = qScopeGuard([] { CloseClipboard(); });
+    const auto handle = GetClipboardData(files ? CF_HDROP : RegisterClipboardFormatW(L"PNG"));
+    if (!handle) {
+      std::fprintf(stderr, "GetClipboardData: %lu\n", GetLastError());
+      return 2;
+    }
+    if (files) {
+      const auto paths = MSWindowsClipboardFiles::pathsFromHandle(handle);
+      if (paths.size() != 1) {
+        return 3;
+      }
+      QFile file(paths.front());
+      if (!file.open(QIODevice::ReadOnly)) {
+        return 4;
+      }
+      const auto data = file.readAll();
+      std::fwrite(data.constData(), 1, data.size(), stdout);
+      return 0;
+    }
+    const auto *data = static_cast<const char *>(GlobalLock(handle));
+    if (!data) {
+      return 3;
+    }
+    std::fwrite(data, 1, GlobalSize(handle), stdout);
+    GlobalUnlock(handle);
+    return 0;
+  }
+  QCoreApplication app(argc, argv);
+  MSWindowsClipboardTests tests;
+  return QTest::qExec(&tests, argc, argv);
+}

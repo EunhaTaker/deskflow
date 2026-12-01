@@ -12,6 +12,8 @@ configure_file(VersionInfo.h.in VersionInfo.h @ONLY)
 add_library(common STATIC
   Action.cpp
   Action.h
+  ClipboardFiles.cpp
+  ClipboardFiles.h
   Coordinate.h
   Enums.h
   ExitCodes.h

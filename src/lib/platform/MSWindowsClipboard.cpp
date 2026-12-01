@@ -9,20 +9,236 @@
 #include "platform/MSWindowsClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/Clipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
+#include "platform/MSWindowsClipboardFiles.h"
 #include "platform/MSWindowsClipboardHTMLConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
+
+#include <QCoreApplication>
+#include <QScopeGuard>
+#include <atomic>
+#include <cstring>
+
+namespace {
+
+using Format = IClipboard::Format;
+
+std::atomic<HWND> offerWindow = nullptr;
+
+class ClipboardOwner : public QObject
+{
+public:
+  explicit ClipboardOwner(QObject *parent) : QObject(parent)
+  {
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW windowClass{};
+    windowClass.hInstance = instance;
+    windowClass.lpszClassName = L"DeskflowClipboardPaste";
+    windowClass.lpfnWndProc = windowProc;
+    RegisterClassW(&windowClass);
+    m_window = CreateWindowExW(
+        WS_EX_TOOLWINDOW, windowClass.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, this
+    );
+    offerWindow = m_window;
+  }
+
+  ~ClipboardOwner() override
+  {
+    if (m_window) {
+      DestroyWindow(m_window);
+    }
+    offerWindow = nullptr;
+  }
+
+  void publish(ClipboardOffer offer, DWORD sequence, const std::string &text, const std::string &html,
+               const std::shared_ptr<ClipboardPasteEndpoint> &endpoint)
+  {
+    if (!m_window || !endpoint->active()) {
+      return;
+    }
+    MSWindowsClipboard clipboard(m_window, GetClipboardOwner() == m_window ? std::nullopt : std::optional(sequence));
+    if (!clipboard.open(0)) {
+      return;
+    }
+    const auto close = qScopeGuard([&] { clipboard.close(); });
+    if (!clipboard.empty()) {
+      return;
+    }
+    m_offer = offer;
+    m_endpoint = endpoint;
+    m_content.reset();
+    clipboard.add(Format::Text, text);
+    clipboard.add(Format::HTML, html);
+    clipboard.advertise(offer);
+  }
+
+private:
+  static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+  {
+    if (message == WM_NCCREATE) {
+      const auto *create = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+      SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto *owner = reinterpret_cast<ClipboardOwner *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (owner && message == WM_RENDERFORMAT) {
+      owner->render(static_cast<UINT>(wParam));
+      return 0;
+    }
+    if (owner && message == WM_DESTROYCLIPBOARD) {
+      owner->m_offer = {};
+      owner->m_endpoint.reset();
+      owner->m_content.reset();
+      return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+  }
+
+  void render(UINT nativeFormat)
+  {
+    LOG_DEBUG("rendering requested clipboard format %u", nativeFormat);
+    if (m_offer.token == 0 || !m_endpoint) {
+      return;
+    }
+    if (!m_content) {
+      auto data = m_endpoint->fetch(m_offer.token);
+      if (data.empty()) {
+        return;
+      }
+      m_content = std::make_unique<Clipboard>();
+      m_content->unmarshall(data, 0);
+    }
+    MSWindowsClipboard clipboard(m_window);
+    clipboard.render(nativeFormat, *m_content);
+  }
+
+  HWND m_window = nullptr;
+  ClipboardOffer m_offer;
+  std::shared_ptr<ClipboardPasteEndpoint> m_endpoint;
+  std::unique_ptr<Clipboard> m_content;
+};
+
+bool isEncodedImage(Format format)
+{
+  return format >= Format::PNG && format <= Format::SVG;
+}
+
+class WindowsImageConverter final : public IMSWindowsClipboardConverter
+{
+public:
+  WindowsImageConverter(UINT nativeFormat, Format format) : m_nativeFormat(nativeFormat), m_format(format)
+  {
+  }
+
+  WindowsImageConverter(const wchar_t *name, Format format)
+      : WindowsImageConverter(RegisterClipboardFormatW(name), format)
+  {
+  }
+
+  Format getFormat() const override
+  {
+    return m_format;
+  }
+
+  UINT getWin32Format() const override
+  {
+    return m_nativeFormat;
+  }
+
+  HANDLE fromIClipboard(const std::string &data) const override
+  {
+    if (m_nativeFormat == 0) {
+      return nullptr;
+    }
+    const HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.size());
+    if (block == nullptr) {
+      return nullptr;
+    }
+    void *target = GlobalLock(block);
+    if (target == nullptr) {
+      GlobalFree(block);
+      return nullptr;
+    }
+    std::memcpy(target, data.data(), data.size());
+    GlobalUnlock(block);
+    return block;
+  }
+
+  std::string toIClipboard(HANDLE data) const override
+  {
+    const auto *source = static_cast<const char *>(GlobalLock(data));
+    if (source == nullptr) {
+      return {};
+    }
+    const auto unlock = qScopeGuard([data] { GlobalUnlock(data); });
+    return std::string(source, GlobalSize(data));
+  }
+
+private:
+  UINT m_nativeFormat;
+  Format m_format;
+};
+
+} // namespace
+
+void MSWindowsClipboard::installOffer(
+    const IClipboard *source, ClipboardOffer offer, std::shared_ptr<ClipboardPasteEndpoint> endpoint
+)
+{
+  if (!source->open(source->getTime())) {
+    return;
+  }
+  auto text = source->get(Format::Text);
+  auto html = source->get(Format::HTML);
+  source->close();
+  auto *app = QCoreApplication::instance();
+  const DWORD sequence = GetClipboardSequenceNumber();
+  QMetaObject::invokeMethod(app, [app, sequence, offer, text = std::move(text), html = std::move(html), endpoint] {
+    static auto *owner = new ClipboardOwner(app);
+    owner->publish(offer, sequence, text, html, endpoint);
+  }, Qt::QueuedConnection);
+}
+
+bool MSWindowsClipboard::ownsOffer()
+{
+  const HWND window = offerWindow.load();
+  return window != nullptr && GetClipboardOwner() == window;
+}
+
+void MSWindowsClipboard::advertise(ClipboardOffer offer) const
+{
+  for (const auto *converter : m_converters) {
+    const UINT nativeFormat = converter->getWin32Format();
+    if (nativeFormat != 0 && offer.has(converter->getFormat())) {
+      SetClipboardData(nativeFormat, nullptr);
+    }
+  }
+}
+
+void MSWindowsClipboard::render(UINT nativeFormat, const Clipboard &content) const
+{
+  for (const auto *converter : m_converters) {
+    if (converter->getWin32Format() == nativeFormat) {
+      content.open(0);
+      const auto bytes = content.get(converter->getFormat());
+      content.close();
+      if (auto *data = bytes.empty() ? nullptr : converter->fromIClipboard(bytes)) {
+        m_facade->write(data, nativeFormat);
+      }
+      break;
+    }
+  }
+}
 
 //
 // MSWindowsClipboard
 //
 
-UINT MSWindowsClipboard::s_ownershipFormat = 0;
-
-MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence)
+MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence, qsizetype fileLimit)
     : m_window(window),
       m_expectedSequence(expectedSequence),
+      m_fileLimit(fileLimit),
       m_time(0),
       m_facade(new MSWindowsClipboardFacade()),
       m_deleteFacade(true)
@@ -31,6 +247,18 @@ MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expecte
   m_converters.push_back(new MSWindowsClipboardUTF16Converter);
   m_converters.push_back(new MSWindowsClipboardBitmapConverter);
   m_converters.push_back(new MSWindowsClipboardHTMLConverter);
+  m_converters.push_back(new WindowsImageConverter(L"PNG", Format::PNG));
+  m_converters.push_back(new WindowsImageConverter(L"image/png", Format::PNG));
+  m_converters.push_back(new WindowsImageConverter(L"JFIF", Format::JPEG));
+  m_converters.push_back(new WindowsImageConverter(L"image/jpeg", Format::JPEG));
+  m_converters.push_back(new WindowsImageConverter(L"GIF", Format::GIF));
+  m_converters.push_back(new WindowsImageConverter(L"image/gif", Format::GIF));
+  m_converters.push_back(new WindowsImageConverter(CF_TIFF, Format::TIFF));
+  m_converters.push_back(new WindowsImageConverter(L"image/tiff", Format::TIFF));
+  m_converters.push_back(new WindowsImageConverter(L"WebP", Format::WebP));
+  m_converters.push_back(new WindowsImageConverter(L"image/webp", Format::WebP));
+  m_converters.push_back(new WindowsImageConverter(L"image/svg+xml", Format::SVG));
+  m_converters.push_back(new MSWindowsClipboardFiles(fileLimit));
 }
 
 MSWindowsClipboard::~MSWindowsClipboard()
@@ -102,7 +330,9 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
         LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
         m_facade->write(win32Data, converter->getWin32Format());
         isSucceeded = true;
-        break;
+        if (!isEncodedImage(format)) {
+          break;
+        }
       } else {
         LOG_DEBUG("failed to convert clipboard data to platform format");
       }
@@ -171,6 +401,9 @@ std::pair<DWORD, DWORD> MSWindowsClipboard::sequenceRange() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  if (format == Format::Files && m_fileLimit <= 0) {
+    return false;
+  }
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
@@ -184,34 +417,22 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
-  // find the converter for the first clipboard format we can handle
-  IMSWindowsClipboardConverter *converter = nullptr;
-  for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
-
-    converter = *index;
-    if (converter->getFormat() == format) {
-      break;
+  if (format == Format::Files && m_fileLimit <= 0) {
+    return {};
+  }
+  for (const auto *converter : m_converters) {
+    const auto nativeFormat = converter->getWin32Format();
+    if (converter->getFormat() != format || !IsClipboardFormatAvailable(nativeFormat)) {
+      continue;
     }
-    converter = nullptr;
+    if (const auto nativeData = GetClipboardData(nativeFormat); nativeData != nullptr) {
+      auto data = converter->toIClipboard(nativeData);
+      if (!data.empty()) {
+        return data;
+      }
+    }
   }
-
-  // if no converter then we don't recognize any formats
-  if (converter == nullptr) {
-    LOG_WARN("no converter for format %d", format);
-    return std::string();
-  }
-
-  // get a handle to the clipboard data
-  HANDLE win32Data = GetClipboardData(converter->getWin32Format());
-  if (win32Data == nullptr) {
-    // nb: can't cause this using integ tests; this is only caused when
-    // the selected converter returns an invalid format -- which you
-    // cannot cause using public functions.
-    return std::string();
-  }
-
-  // convert
-  return converter->toIClipboard(win32Data);
+  return {};
 }
 
 void MSWindowsClipboard::clearConverters()
@@ -224,20 +445,11 @@ void MSWindowsClipboard::clearConverters()
 
 bool MSWindowsClipboard::isOwnedByDeskflow()
 {
-  // create ownership format if we haven't yet
-  if (s_ownershipFormat == 0) {
-    s_ownershipFormat = RegisterClipboardFormat(TEXT("Deskflow Ownership"));
-  }
   return (IsClipboardFormatAvailable(getOwnershipFormat()) != 0);
 }
 
 UINT MSWindowsClipboard::getOwnershipFormat()
 {
-  // create ownership format if we haven't yet
-  if (s_ownershipFormat == 0) {
-    s_ownershipFormat = RegisterClipboardFormat(TEXT("Deskflow Ownership"));
-  }
-
-  // return the format
-  return s_ownershipFormat;
+  static const auto format = RegisterClipboardFormatW(L"Deskflow Ownership");
+  return format;
 }

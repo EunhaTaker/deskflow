@@ -14,6 +14,7 @@
 #include "base/EventTypes.h"
 #include "common/Enums.h"
 #include "deskflow/IClipboard.h"
+#include "deskflow/ClipboardPaste.h"
 #include "net/NetworkAddress.h"
 
 #include <climits>
@@ -162,6 +163,8 @@ public:
     return m_resolvedAddressesCount;
   }
   size_t getMaximumClipboardReceiveSizeBytes() const;
+  void serveClipboardPaste(uint32_t token);
+  void receiveClipboardPaste(uint32_t token, std::string data);
 
   //@}
 
@@ -235,6 +238,8 @@ private:
   bool m_sentClipboard[kClipboardEnd];
   IClipboard::Time m_timeClipboard[kClipboardEnd];
   std::string m_dataClipboard[kClipboardEnd];
+  ClipboardPasteStore m_clipboardPaste;
+  std::shared_ptr<ClipboardPasteRequest> m_pendingPaste;
   IEventQueue *m_events = nullptr;
   bool m_useSecureNetwork = false;
   bool m_enableClipboard = true;

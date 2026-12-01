@@ -20,9 +20,13 @@
 #include <mach/mach_port.h>
 
 #include <bitset>
+#include <future>
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C"
@@ -38,6 +42,7 @@ class Mutex;
 class Thread;
 class OSXKeyState;
 class OSXScreenSaver;
+class ClipboardPasteEndpoint;
 class IEventQueue;
 class Mutex;
 
@@ -57,6 +62,7 @@ public:
   // IComputer overrides
   void *getEventTarget() const override;
   bool getClipboard(ClipboardID id, IClipboard *) const override;
+  bool hasPendingClipboardRead() const override;
   void getShape(int32_t &x, int32_t &y, int32_t &width, int32_t &height) const override;
   void getCursorPos(int32_t &x, int32_t &y) const override;
 
@@ -111,6 +117,9 @@ private:
   // convenience function to send events
   void sendEvent(EventTypes type, void * = nullptr) const;
   void sendClipboardEvent(EventTypes type, ClipboardID id) const;
+  bool prepareClipboardFiles() const;
+  void scheduleClipboardFilesCheck() const;
+  void cancelClipboardFilesCheck() const;
 
   // message handlers
   bool onMouseMove(CGEventRef event);
@@ -257,6 +266,16 @@ private:
 
   // clipboards
   OSXClipboard m_pasteboard;
+  std::shared_ptr<ClipboardPasteEndpoint> m_clipboardPasteEndpoint;
+  bool m_hasClipboardOffer = false;
+  using ClipboardFilesRevision = std::pair<int64_t, qsizetype>;
+  bool m_clipboardSharingEnabled = true;
+  qsizetype m_clipboardFileLimit = 0;
+  mutable std::optional<ClipboardFilesRevision> m_clipboardFilesRevision;
+  mutable ClipboardFilesRevision m_clipboardFilesReadRevision;
+  mutable std::future<std::string> m_clipboardFilesRead;
+  mutable std::string m_clipboardFiles;
+  mutable EventQueueTimer *m_clipboardFilesTimer = nullptr;
   uint32_t m_sequenceNumber;
 
   // screen saver stuff

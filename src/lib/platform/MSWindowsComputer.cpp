@@ -15,6 +15,7 @@
 #include "base/Log.h"
 #include "base/TMethodJob.h"
 #include "client/Client.h"
+#include "common/ClipboardFiles.h"
 #include "common/Constants.h"
 #include "common/Settings.h"
 #include "deskflow/App.h"
@@ -24,6 +25,7 @@
 #include "deskflow/KeyMap.h"
 #include "deskflow/OptionTypes.h"
 #include "platform/MSWindowsClipboard.h"
+#include "platform/MSWindowsClipboardFiles.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
 #include "platform/MSWindowsKeyState.h"
@@ -147,6 +149,9 @@ MSWindowsComputer::~MSWindowsComputer()
   if (m_isEnabled) {
     disable();
   }
+  if (m_clipboardPasteEndpoint) {
+    m_clipboardPasteEndpoint->close();
+  }
   if (m_clipboardReader.joinable()) {
     m_clipboardReader.join();
   }
@@ -209,6 +214,11 @@ void MSWindowsComputer::disable()
 {
   LOG_DEBUG("disabling %s computer", m_isPrimary ? "primary" : "secondary");
   m_isEnabled = false;
+  if (m_clipboardPasteEndpoint) {
+    m_clipboardPasteEndpoint->close();
+    m_clipboardPasteEndpoint.reset();
+  }
+  m_hasClipboardOffer = false;
   resetClipboardSnapshot();
 
   // stop tracking the active desk
@@ -324,8 +334,39 @@ void MSWindowsComputer::leave()
   m_isOnComputer = false;
 }
 
-bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
+bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
+  if (id == kClipboardSelection) {
+    if (m_hasClipboardOffer || MSWindowsClipboard::ownsOffer()) {
+      return true;
+    }
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+      return true;
+    }
+    if (m_pendingClipboardWrite && *m_pendingClipboardWrite) {
+      const auto &pending = *m_pendingClipboardWrite;
+      pending->open(pending->getTime());
+      const bool hasFiles = pending->has(IClipboard::Format::Files);
+      pending->close();
+      if (hasFiles) {
+        return true;
+      }
+    }
+  }
+
+  const auto offer = ClipboardOffer::read(src);
+  if (id == kClipboardClipboard && src != nullptr) {
+    m_hasClipboardOffer = offer.token != 0;
+  }
+  if (m_hasClipboardOffer && offer.token != 0) {
+    if (!m_clipboardPasteEndpoint) {
+      m_clipboardPasteEndpoint = std::make_shared<ClipboardPasteEndpoint>(m_events, getEventTarget());
+    }
+    resetClipboardSnapshot();
+    MSWindowsClipboard::installOffer(src, offer, m_clipboardPasteEndpoint);
+    return true;
+  }
+
   if (m_clipboardReader.joinable() || m_pendingClipboardWrite) {
     // The reader may still hold the native clipboard lock. Retain the newest
     // write (or ownership claim) until it releases the clipboard.
@@ -414,10 +455,15 @@ void MSWindowsComputer::setOptions(const OptionsList &options)
     if (options[i] == kOptionClipboardSharing) {
       m_clipboardSharingEnabled = options[i + 1] != 0;
     } else if (options[i] == kOptionClipboardSharingSize) {
-      m_clipboardSizeEnabled = static_cast<int32_t>(options[i + 1]) > 0;
+      const auto limit = std::max<int32_t>(0, static_cast<int32_t>(options[i + 1]));
+      const auto limitBytes = static_cast<qsizetype>(limit) * 1024;
+      if (m_clipboardLimitBytes != limitBytes) {
+        m_clipboardLimitBytes = limitBytes;
+        resetClipboardSnapshot();
+      }
     }
   }
-  if (!m_clipboardSharingEnabled || !m_clipboardSizeEnabled) {
+  if (!m_clipboardSharingEnabled || m_clipboardLimitBytes == 0) {
     resetClipboardSnapshot();
   }
 }
@@ -451,8 +497,8 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 bool MSWindowsComputer::hasPendingClipboardRead() const
 {
   const DWORD sequence = GetClipboardSequenceNumber();
-  return m_isEnabled && m_clipboardSharingEnabled && m_clipboardSizeEnabled && sequence != 0 &&
-         sequence != m_snapshotClipboardSequence && GetClipboardOwner() != m_window;
+  return m_isEnabled && m_clipboardSharingEnabled && m_clipboardLimitBytes > 0 && sequence != 0 &&
+         sequence != m_snapshotClipboardSequence && GetClipboardOwner() != m_window && !MSWindowsClipboard::ownsOffer();
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1382,11 +1428,12 @@ bool MSWindowsComputer::onDisplayChange()
 
 void MSWindowsComputer::startClipboardRead(DWORD sequence) const
 {
-  if (!m_isEnabled || !m_clipboardSharingEnabled || !m_clipboardSizeEnabled) {
+  if (!m_isEnabled || !m_clipboardSharingEnabled || m_clipboardLimitBytes == 0) {
     return;
   }
 
-  if (sequence == 0 || sequence == m_snapshotClipboardSequence || GetClipboardOwner() == m_window) {
+  if (sequence == 0 || sequence == m_snapshotClipboardSequence || GetClipboardOwner() == m_window ||
+      MSWindowsClipboard::ownsOffer()) {
     return;
   }
 
@@ -1398,7 +1445,7 @@ void MSWindowsComputer::startClipboardRead(DWORD sequence) const
   // Keep that work off the thread that handles keyboard and mouse input.
   try {
     m_discardClipboardRead = false;
-    m_clipboardReader = std::thread([this] {
+    m_clipboardReader = std::thread([this, limit = m_clipboardLimitBytes] {
       std::unique_ptr<Clipboard> snapshot;
       std::pair<DWORD, DWORD> sequenceRange{};
       try {
@@ -1406,6 +1453,26 @@ void MSWindowsComputer::startClipboardRead(DWORD sequence) const
         MSWindowsClipboard source(nullptr);
         if (Clipboard::copy(snapshot.get(), &source)) {
           sequenceRange = source.sequenceRange();
+          constexpr qsizetype clipboardEnvelopeSize = 13;
+          if (limit > clipboardEnvelopeSize && IsClipboardFormatAvailable(CF_HDROP)) {
+            MSWindowsClipboard files(nullptr, sequenceRange.second);
+            if (files.open(0)) {
+              const auto paths = MSWindowsClipboardFiles::pathsFromHandle(GetClipboardData(CF_HDROP));
+              files.close();
+              sequenceRange.second = files.sequenceRange().second;
+
+              // Release the system clipboard before reading file contents from disk.
+              const auto contents = ClipboardFiles::pack(paths, limit - clipboardEnvelopeSize);
+              if (!contents.empty()) {
+                snapshot->open(0);
+                snapshot->add(IClipboard::Format::Files, contents);
+                snapshot->close();
+              }
+            } else {
+              snapshot.reset();
+              sequenceRange = {};
+            }
+          }
         } else {
           snapshot.reset();
         }
@@ -1433,7 +1500,7 @@ void MSWindowsComputer::onClipboardRead()
   m_clipboardReader.join();
   m_clipboardReadReady = false;
   auto snapshot = std::move(m_readingClipboard);
-  if (!m_isEnabled || !m_clipboardSharingEnabled || !m_clipboardSizeEnabled) {
+  if (!m_isEnabled || !m_clipboardSharingEnabled || m_clipboardLimitBytes == 0) {
     return;
   }
 
@@ -1455,12 +1522,13 @@ void MSWindowsComputer::onClipboardRead()
     return;
   }
 
-  if (GetClipboardOwner() == m_window) {
+  if (GetClipboardOwner() == m_window || MSWindowsClipboard::ownsOffer()) {
     checkClipboards();
     return;
   }
 
   if (snapshot) {
+    m_hasClipboardOffer = false;
     m_clipboardSnapshot = std::move(snapshot);
     m_snapshotClipboardSequence = sequence;
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);

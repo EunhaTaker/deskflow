@@ -24,6 +24,7 @@
 #include <Windows.h>
 
 class Clipboard;
+class ClipboardPasteEndpoint;
 class EventQueueTimer;
 class MSWindowsDesks;
 class MSWindowsKeyState;
@@ -309,7 +310,9 @@ private:
   // The same window owns the shared clipboard and receives its change notifications.
   HWND m_window = nullptr;
   bool m_clipboardSharingEnabled = true;
-  bool m_clipboardSizeEnabled = true;
+  qsizetype m_clipboardLimitBytes = 3 * 1024 * 1024;
+  std::shared_ptr<ClipboardPasteEndpoint> m_clipboardPasteEndpoint;
+  bool m_hasClipboardOffer = false;
   static constexpr UINT kClipboardReadMessage = WM_APP + 0x0020;
   mutable std::thread m_clipboardReader;
   mutable std::atomic_bool m_clipboardReadReady{false};

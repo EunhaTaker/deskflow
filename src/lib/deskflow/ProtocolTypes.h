@@ -405,6 +405,7 @@ extern const char *const kMsgCLeave;
  * @since Protocol version 1.0
  */
 extern const char *const kMsgCClipboard;
+extern const char *const kMsgClipboardRequest;
 
 /**
  * @brief Screensaver state change

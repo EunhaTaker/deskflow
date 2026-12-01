@@ -9,6 +9,7 @@
 #include "ClipboardTests.h"
 
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardPaste.h"
 
 void ClipboardTests::initTestCase()
 {
@@ -228,6 +229,59 @@ void ClipboardTests::equalClipboards()
   clipboard2.open(0);
   QCOMPARE(clipboard2.get(IClipboard::Format::Text), kTestString1);
   clipboard2.close();
+}
+
+void ClipboardTests::omitsOversizeBitmapWhenEncodedImageFits()
+{
+  using enum IClipboard::Format;
+  Clipboard clipboard;
+  clipboard.open(0);
+  clipboard.add(Bitmap, std::string(1024, 'q'));
+  clipboard.add(PNG, "small PNG");
+  clipboard.close();
+
+  Clipboard receiver;
+  receiver.unmarshall(clipboard.marshallForTransfer(2048), 0);
+  receiver.open(0);
+  QVERIFY(receiver.has(Bitmap));
+  QCOMPARE(receiver.get(PNG), "small PNG");
+  receiver.close();
+
+  const auto compact = clipboard.marshallForTransfer(100);
+  QVERIFY(compact.size() <= 100);
+  receiver.unmarshall(compact, 0);
+  receiver.open(0);
+  QVERIFY(!receiver.has(Bitmap));
+  QCOMPARE(receiver.get(PNG), "small PNG");
+  receiver.close();
+}
+
+void ClipboardTests::keepsMediaAtSourceUntilRequested()
+{
+  using enum IClipboard::Format;
+  Clipboard clipboard;
+  clipboard.open(0);
+  clipboard.add(Text, "local text");
+  clipboard.add(PNG, "original PNG data");
+  clipboard.close();
+
+  ClipboardPasteStore source;
+  source.offer(clipboard, kClipboardClipboard, 1024);
+  const auto offer = ClipboardOffer::read(&clipboard);
+  QVERIFY(offer.token != 0);
+  QVERIFY(offer.has(PNG));
+  QCOMPARE(offer.fileCount, 0);
+  QCOMPARE(clipboard.marshall().find("original PNG data"), std::string::npos);
+  QCOMPARE(source.get(offer.token ^ 1u), std::string{});
+
+  Clipboard pasted;
+  pasted.unmarshall(source.get(offer.token), 0);
+  pasted.open(0);
+  QCOMPARE(pasted.get(PNG), "original PNG data");
+  QVERIFY(!pasted.has(Text));
+  pasted.close();
+  source.clear();
+  QVERIFY(source.get(offer.token).empty());
 }
 
 QTEST_MAIN(ClipboardTests)

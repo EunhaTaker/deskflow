@@ -41,6 +41,8 @@ public:
   unmarshalled to restore the clipboard and return the buffer.
   */
   std::string marshall() const;
+  std::string marshallForTransfer(size_t byteLimit);
+  std::string take(Format);
 
   //@}
 

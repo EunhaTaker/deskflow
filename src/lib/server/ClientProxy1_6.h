@@ -23,6 +23,9 @@ public:
 
   void setClipboard(ClipboardID id, const IClipboard *clipboard) override;
   bool recvClipboard() override;
+  bool parseMessage(const uint8_t *code) override;
+  void requestClipboardPaste(uint32_t token) override;
+  void sendClipboardPaste(uint32_t token, std::string data) override;
 
 private:
   IEventQueue *m_events;

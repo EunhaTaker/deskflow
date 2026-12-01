@@ -9,23 +9,124 @@
 
 #include "arch/ArchException.h"
 #include "base/Log.h"
+#include "common/ClipboardFiles.h"
 #include "platform/OSXClipboardBMPConverter.h"
 #include "platform/OSXClipboardHTMLConverter.h"
 #include "platform/OSXClipboardTextConverter.h"
 #include "platform/OSXClipboardUTF16Converter.h"
 #include "platform/OSXClipboardUTF8Converter.h"
 
+#include <QUrl>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+
+namespace {
+
+using FileUrlData = std::unique_ptr<const __CFData, decltype(&CFRelease)>;
+
+bool hasFileUrl(PasteboardRef pasteboard, PasteboardItemID item)
+{
+  PasteboardFlavorFlags flags;
+  return PasteboardGetItemFlavorFlags(pasteboard, item, CFSTR("public.file-url"), &flags) == noErr;
+}
+
+void putFileUrls(PasteboardRef pasteboard, const QList<QString> &paths)
+{
+  for (qsizetype index = 0; index < paths.size(); ++index) {
+    const auto url = QUrl::fromLocalFile(paths.at(index)).toEncoded();
+    const FileUrlData data(
+        CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(url.constData()), url.size()), &CFRelease
+    );
+    if (!data) {
+      break;
+    }
+
+    const auto item = reinterpret_cast<PasteboardItemID>(static_cast<std::uintptr_t>(index + 1));
+    const auto result = PasteboardPutItemFlavor(pasteboard, item, CFSTR("public.file-url"), data.get(), kPasteboardFlavorNoFlags);
+    if (result != noErr) {
+      LOG_WARN("failed to write file URL to pasteboard: error %i", result);
+      break;
+    }
+  }
+}
+
+} // namespace
+
+namespace {
+
+using Format = IClipboard::Format;
+
+bool isEncodedImage(Format format)
+{
+  return format >= Format::PNG && format <= Format::SVG;
+}
+
+class OSXImageConverter final : public IOSXClipboardConverter
+{
+public:
+  OSXImageConverter(CFStringRef flavor, Format format) : m_flavor(flavor), m_format(format)
+  {
+  }
+
+  Format getFormat() const override
+  {
+    return m_format;
+  }
+
+  CFStringRef getOSXFormat() const override
+  {
+    return m_flavor;
+  }
+
+  std::string fromIClipboard(const std::string &data) const override
+  {
+    return data;
+  }
+
+  std::string toIClipboard(const std::string &data) const override
+  {
+    return data;
+  }
+
+private:
+  CFStringRef m_flavor;
+  Format m_format;
+};
+
+bool hasFlavor(PasteboardRef board, PasteboardItemID item, const IOSXClipboardConverter &converter)
+{
+  PasteboardFlavorFlags flags;
+  return PasteboardGetItemFlavorFlags(board, item, converter.getOSXFormat(), &flags) == noErr &&
+         (!isEncodedImage(converter.getFormat()) || (flags & kPasteboardFlavorSystemTranslated) == 0);
+}
+
+} // namespace
+
 //
 // OSXClipboard
 //
 
-OSXClipboard::OSXClipboard() : m_time(0), m_pboard(nullptr)
+OSXClipboard::OSXClipboard(qsizetype fileLimit) : m_time(0), m_pboard(nullptr), m_fileLimit(fileLimit)
 {
   m_converters.push_back(new OSXClipboardHTMLConverter);
   m_converters.push_back(new OSXClipboardBMPConverter);
   m_converters.push_back(new OSXClipboardUTF8Converter);
   m_converters.push_back(new OSXClipboardUTF16Converter);
   m_converters.push_back(new OSXClipboardTextConverter);
+  m_converters.push_back(new OSXImageConverter(CFSTR("public.png"), Format::PNG));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.trolltech.anymime.image--png"), Format::PNG));
+  m_converters.push_back(new OSXImageConverter(CFSTR("public.jpeg"), Format::JPEG));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.trolltech.anymime.image--jpeg"), Format::JPEG));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.compuserve.gif"), Format::GIF));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.trolltech.anymime.image--gif"), Format::GIF));
+  m_converters.push_back(new OSXImageConverter(CFSTR("public.tiff"), Format::TIFF));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.trolltech.anymime.image--tiff"), Format::TIFF));
+  m_converters.push_back(new OSXImageConverter(CFSTR("org.webmproject.webp"), Format::WebP));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.trolltech.anymime.image--webp"), Format::WebP));
+  m_converters.push_back(new OSXImageConverter(CFSTR("public.svg-image"), Format::SVG));
+  m_converters.push_back(new OSXImageConverter(CFSTR("com.trolltech.anymime.image--svg+xml"), Format::SVG));
 
   OSStatus createErr = PasteboardCreate(kPasteboardClipboard, &m_pboard);
   if (createErr != noErr) {
@@ -35,15 +136,15 @@ OSXClipboard::OSXClipboard() : m_time(0), m_pboard(nullptr)
     return;
   }
 
-  OSStatus syncErr = PasteboardSynchronize(m_pboard);
-  if (syncErr != noErr) {
-    LOG_WARN("failed to syncronize clipboard: error %i", syncErr);
-  }
+  PasteboardSynchronize(m_pboard);
 }
 
 OSXClipboard::~OSXClipboard()
 {
   clearConverters();
+  if (m_pboard != nullptr) {
+    CFRelease(m_pboard);
+  }
 }
 
 bool OSXClipboard::empty()
@@ -77,6 +178,13 @@ bool OSXClipboard::synchronize()
 
 void OSXClipboard::add(Format format, const std::string &data)
 {
+  if (format == Format::Files) {
+    if (m_pboard != nullptr && !data.empty()) {
+      putFileUrls(m_pboard, ClipboardFiles::materialize(data));
+    }
+    return;
+  }
+
   if (m_pboard == nullptr)
     return;
 
@@ -133,23 +241,21 @@ IClipboard::Time OSXClipboard::getTime() const
 
 bool OSXClipboard::has(Format format) const
 {
+  if (format == Format::Files) {
+    return m_fileLimit > 0 && hasFileUrls();
+  }
+
   if (m_pboard == nullptr)
     return false;
 
   PasteboardItemID item;
-  PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item);
+  if (PasteboardGetItemIdentifier(m_pboard, 1, &item) != noErr) {
+    return false;
+  }
 
-  for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
-    IOSXClipboardConverter *converter = *index;
-    if (converter->getFormat() == format) {
-      PasteboardFlavorFlags flags;
-      CFStringRef type = converter->getOSXFormat();
-
-      OSStatus res;
-
-      if ((res = PasteboardGetItemFlavorFlags(m_pboard, item, type, &flags)) == noErr) {
-        return true;
-      }
+  for (const auto *converter : m_converters) {
+    if (converter->getFormat() == format && hasFlavor(m_pboard, item, *converter)) {
+      return true;
     }
   }
 
@@ -158,6 +264,10 @@ bool OSXClipboard::has(Format format) const
 
 std::string OSXClipboard::get(Format format) const
 {
+  if (format == Format::Files) {
+    return m_fileLimit > 0 ? ClipboardFiles::pack(filePaths(), m_fileLimit) : std::string{};
+  }
+
   CFStringRef type;
   PasteboardItemID item;
   std::string result;
@@ -165,17 +275,18 @@ std::string OSXClipboard::get(Format format) const
   if (m_pboard == nullptr)
     return result;
 
-  PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item);
+  if (PasteboardGetItemIdentifier(m_pboard, 1, &item) != noErr) {
+    return result;
+  }
 
   // find the converter for the first clipboard format we can handle
   IOSXClipboardConverter *converter = nullptr;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     converter = *index;
 
-    PasteboardFlavorFlags flags;
     type = converter->getOSXFormat();
 
-    if (converter->getFormat() == format && PasteboardGetItemFlavorFlags(m_pboard, item, type, &flags) == noErr) {
+    if (converter->getFormat() == format && hasFlavor(m_pboard, item, *converter)) {
       break;
     }
     converter = nullptr;
@@ -210,10 +321,61 @@ std::string OSXClipboard::get(Format format) const
   return converter->toIClipboard(result);
 }
 
+bool OSXClipboard::hasFileUrls() const
+{
+  ItemCount count = 0;
+  if (m_pboard == nullptr || PasteboardGetItemCount(m_pboard, &count) != noErr) {
+    return false;
+  }
+  const auto maxItems = std::min<CFIndex>(count, ClipboardFiles::maxFileCount);
+  for (CFIndex index = 1; index <= maxItems; ++index) {
+    PasteboardItemID item;
+    if (PasteboardGetItemIdentifier(m_pboard, index, &item) == noErr && hasFileUrl(m_pboard, item)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+QList<QString> OSXClipboard::filePaths() const
+{
+  ItemCount count = 0;
+  if (m_pboard == nullptr || PasteboardGetItemCount(m_pboard, &count) != noErr ||
+      count > ClipboardFiles::maxFileCount) {
+    return {};
+  }
+
+  QList<QString> paths;
+  for (CFIndex index = 1; index <= count; ++index) {
+    PasteboardItemID item;
+    if (PasteboardGetItemIdentifier(m_pboard, index, &item) != noErr || !hasFileUrl(m_pboard, item)) {
+      continue;
+    }
+    CFDataRef buffer = nullptr;
+    const auto result = PasteboardCopyItemFlavorData(m_pboard, item, CFSTR("public.file-url"), &buffer);
+    const FileUrlData data(buffer, &CFRelease);
+    if (result != noErr || !data) {
+      return {};
+    }
+    auto url = QUrl::fromEncoded(
+        QByteArray(reinterpret_cast<const char *>(CFDataGetBytePtr(data.get())), CFDataGetLength(data.get())),
+        QUrl::StrictMode
+    );
+    if (!url.isLocalFile() || (!url.host().isEmpty() && url.host() != QStringLiteral("localhost"))) {
+      return {};
+    }
+    url.setHost(QString{});
+    const auto path = url.toLocalFile();
+    if (!path.startsWith(QLatin1Char('/'))) {
+      return {};
+    }
+    paths.append(path);
+  }
+  return paths;
+}
+
 void OSXClipboard::clearConverters()
 {
-  if (m_pboard == nullptr)
-    return;
 
   for (ConverterList::iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     delete *index;

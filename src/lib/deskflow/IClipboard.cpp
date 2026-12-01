@@ -138,7 +138,10 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
         for (int32_t format = 0; format != static_cast<int>(Format::TotalFormats); ++format) {
           auto eFormat = (IClipboard::Format)format;
           if (src->has(eFormat)) {
-            dst->add(eFormat, src->get(eFormat));
+            auto data = src->get(eFormat);
+            if (eFormat != Format::Files || !data.empty()) {
+              dst->add(eFormat, data);
+            }
           }
         }
         success = true;

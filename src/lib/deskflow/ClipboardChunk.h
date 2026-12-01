@@ -21,6 +21,8 @@ class IStream;
 
 struct ClipboardChunkAssemblyState
 {
+  ClipboardID id = 0;
+  uint32_t sequence = 0;
   size_t expectedSize = 0;
   bool active = false;
 };

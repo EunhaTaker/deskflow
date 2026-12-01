@@ -68,6 +68,12 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
 
   // install event handlers
   m_events->addHandler(EventTypes::Timer, this, [this](const auto &) { handleSwitchWaitTimeout(); });
+  m_events->addHandler(EventTypes::ClipboardPasteRequested, m_primaryClient->getEventTarget(), [this](const auto &e) {
+    m_pendingLocalPaste = static_cast<const ClipboardPasteEvent *>(e.getDataObject())->request;
+    if (!m_pendingLocalPaste->expired()) {
+      requestClipboardPaste(m_primaryClient, m_pendingLocalPaste->token());
+    }
+  });
   m_events->addHandler(EventTypes::KeyStateKeyDown, m_inputFilter, [this](const auto &e) { handleKeyDownEvent(e); });
   m_events->addHandler(EventTypes::KeyStateKeyUp, m_inputFilter, [this](const auto &e) { handleKeyUpEvent(e); });
   m_events->addHandler(EventTypes::KeyStateKeyRepeat, m_inputFilter, [this](const auto &e) {
@@ -167,6 +173,10 @@ Server::~Server()
   m_events->removeHandler(PrimaryComputerFakeInputBegin, m_inputFilter);
   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
   m_events->removeHandler(Timer, this);
+  m_events->removeHandler(ClipboardPasteRequested, m_primaryClient->getEventTarget());
+  if (m_pendingLocalPaste) {
+    m_pendingLocalPaste->complete({});
+  }
   stopSwitch();
 
   try {
@@ -200,6 +210,56 @@ Server::~Server()
 size_t Server::getMaximumClipboardSizeBytes() const
 {
   return m_maximumClipboardSize * 1024;
+}
+
+void Server::requestClipboardPaste(BaseClientProxy *requester, uint32_t token)
+{
+  const auto &clipboard = m_clipboards[kClipboardClipboard];
+  const auto offer = ClipboardOffer::read(&clipboard.m_clipboard);
+  auto owner = m_clients.find(clipboard.m_clipboardOwner);
+  if (!m_enableClipboard || getMaximumClipboardSizeBytes() == 0 || token == 0 || token != offer.token ||
+      owner == m_clients.end() || requester == owner->second || !m_clientSet.contains(requester)) {
+    if (requester == m_primaryClient) {
+      m_pendingLocalPaste->complete({});
+      m_pendingLocalPaste.reset();
+    } else {
+      requester->sendClipboardPaste(token, {});
+    }
+    return;
+  }
+
+  auto *source = owner->second;
+  m_clipboardPasteRoutes.insert_or_assign(requester, ClipboardPasteRoute{source, token});
+  if (source == m_primaryClient) {
+    receiveClipboardPaste(source, token, m_clipboardPaste.get(token));
+  } else {
+    source->requestClipboardPaste(token);
+  }
+}
+
+void Server::receiveClipboardPaste(BaseClientProxy *source, uint32_t token, std::string data)
+{
+  const auto &clipboard = m_clipboards[kClipboardClipboard];
+  if (!m_enableClipboard || token != ClipboardOffer::read(&clipboard.m_clipboard).token ||
+      getName(source) != clipboard.m_clipboardOwner || data.size() > getMaximumClipboardSizeBytes()) {
+    data.clear();
+  }
+  for (auto it = m_clipboardPasteRoutes.begin(); it != m_clipboardPasteRoutes.end();) {
+    const auto &[expectedSource, expectedToken] = it->second;
+    if (expectedSource != source || expectedToken != token) {
+      ++it;
+      continue;
+    }
+    if (it->first == m_primaryClient) {
+      if (m_pendingLocalPaste && m_pendingLocalPaste->token() == token) {
+        m_pendingLocalPaste->complete(data);
+        m_pendingLocalPaste.reset();
+      }
+    } else {
+      it->first->sendClipboardPaste(token, data);
+    }
+    it = m_clipboardPasteRoutes.erase(it);
+  }
 }
 
 bool Server::setConfig(const ServerConfig &config)
@@ -1455,6 +1515,14 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
+  if (sender == m_primaryClient) {
+    m_clipboardPaste.offer(clipboard.m_clipboard, id, getMaximumClipboardSizeBytes());
+  } else {
+    // An older peer may still send eager media. Forward only announced media.
+    for (int f = static_cast<int>(IClipboard::Format::Bitmap); f <= static_cast<int>(IClipboard::Format::Files); ++f) {
+      clipboard.m_clipboard.take(static_cast<IClipboard::Format>(f));
+    }
+  }
   std::string data = clipboard.m_clipboard.marshall();
   if (data.size() > m_maximumClipboardSize * 1024) {
     LOG_WARN("not sending clipboard data, exceeds limit: %i KB", m_maximumClipboardSize);
@@ -1924,6 +1992,21 @@ bool Server::addClient(BaseClientProxy *client)
 
 bool Server::removeClient(BaseClientProxy *client)
 {
+  m_clipboardPasteRoutes.erase(client);
+  for (auto it = m_clipboardPasteRoutes.begin(); it != m_clipboardPasteRoutes.end();) {
+    if (it->second.source == client) {
+      const auto token = it->second.token;
+      if (it->first == m_primaryClient && m_pendingLocalPaste && m_pendingLocalPaste->token() == token) {
+        m_pendingLocalPaste->complete({});
+        m_pendingLocalPaste.reset();
+      } else {
+        it->first->sendClipboardPaste(token, {});
+      }
+      it = m_clipboardPasteRoutes.erase(it);
+    } else {
+      ++it;
+    }
+  }
   using enum EventTypes;
   // return false if not in list
   ClientSet::iterator i = m_clientSet.find(client);

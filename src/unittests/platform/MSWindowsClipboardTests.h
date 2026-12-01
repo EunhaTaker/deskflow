@@ -8,6 +8,9 @@
 
 #include <QTest>
 
+#define WIN32_LEAN_AND_MEAN
+#include <Windows.h>
+
 class MSWindowsClipboardTests : public QObject
 {
   Q_OBJECT
@@ -15,6 +18,7 @@ private Q_SLOTS:
   // Test are run in order top to bottom
   void initTestCase();
   void cleanupTestCase();
+  void cleanup();
   void emptyUnusedClipboard();
   void emptyOpenCalled();
   void emptySingleFormat();
@@ -30,8 +34,12 @@ private Q_SLOTS:
   void isOwnedByDeskflow();
   void normalisesMalformedMacBitmap();
   void preservesHealthyMacV5Bitmap();
+  void publishesPngUnderBothNativeNames();
+  void requestsMediaWhenAnotherProcessReadsIt_data();
+  void requestsMediaWhenAnotherProcessReadsIt();
 
 private:
+  HWND m_window = nullptr;
   Log m_log;
   const std::string m_testString = "deskflow test string";
   const std::string m_testString2 = "Another String";

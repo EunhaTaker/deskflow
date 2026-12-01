@@ -94,7 +94,7 @@ TransferState ClipboardChunk::assemble(
     return Error;
   }
 
-  if (id >= kClipboardEnd) {
+  if (id > kClipboardPaste) {
     LOG_ERR("clipboard chunk invalid id: %d", id);
     reset();
     return Error;
@@ -112,6 +112,8 @@ TransferState ClipboardChunk::assemble(
     clearCachedData(dataCached);
     state.expectedSize = static_cast<size_t>(expected);
     state.active = true;
+    state.id = id;
+    state.sequence = sequence;
 
     if (isOversize()) {
       LOG_WARN("not receiving clipboard data, exceeds limit, size: %zu, limit: %zu", state.expectedSize, maxDataSize);
@@ -121,7 +123,7 @@ TransferState ClipboardChunk::assemble(
     LOG_DEBUG("start receiving clipboard data, expected size=%zu", state.expectedSize);
     return Started;
   } else if (mark == ChunkType::DataChunk) {
-    if (!state.active) {
+    if (!state.active || state.id != id || state.sequence != sequence) {
       LOG_ERR("clipboard data chunk before start");
       reset();
       return Error;
@@ -144,7 +146,7 @@ TransferState ClipboardChunk::assemble(
     dataCached.append(data);
     return TransferState::InProgress;
   } else if (mark == ChunkType::DataEnd) {
-    if (!state.active) {
+    if (!state.active || state.id != id || state.sequence != sequence) {
       LOG_ERR("clipboard end chunk before start");
       reset();
       return Error;

@@ -12,6 +12,7 @@
 #include "io/IStream.h"
 #include "server/Server.h"
 
+#include <cstring>
 #include <utility>
 
 //
@@ -41,6 +42,29 @@ void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
   }
 }
 
+bool ClientProxy1_6::parseMessage(const uint8_t *code)
+{
+  if (memcmp(code, kMsgClipboardRequest, 4) != 0) {
+    return ClientProxy1_5::parseMessage(code);
+  }
+  uint32_t token;
+  if (!ProtocolUtil::readf(getStream(), kMsgClipboardRequest + 4, &token)) {
+    return false;
+  }
+  m_server->requestClipboardPaste(this, token);
+  return true;
+}
+
+void ClientProxy1_6::requestClipboardPaste(uint32_t token)
+{
+  ProtocolUtil::writef(getStream(), kMsgClipboardRequest, token);
+}
+
+void ClientProxy1_6::sendClipboardPaste(uint32_t token, std::string data)
+{
+  m_clipboardSender.sendClipboard(std::move(data), kClipboardPaste, token);
+}
+
 bool ClientProxy1_6::recvClipboard()
 {
   // parse message
@@ -55,6 +79,10 @@ bool ClientProxy1_6::recvClipboard()
     size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
     LOG_DEBUG("receiving clipboard %d size=%zu", id, size);
   } else if (r == TransferState::Finished) {
+    if (id == kClipboardPaste) {
+      m_server->receiveClipboardPaste(this, seq, std::exchange(m_clipboardDataCached, {}));
+      return true;
+    }
     LOG(
         (CLOG_DEBUG "received client \"%s\" clipboard %d seqnum=%d, size=%zu", getName().c_str(), id, seq,
          m_clipboardDataCached.size())

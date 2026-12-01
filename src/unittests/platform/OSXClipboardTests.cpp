@@ -8,8 +8,12 @@
 
 #include "OSXClipboardTests.h"
 
+#include "common/ClipboardFiles.h"
 #include "platform/OSXClipboard.h"
 #include "platform/OSXClipboardUTF8Converter.h"
+
+#include <QFile>
+#include <QTemporaryDir>
 
 void OSXClipboardTests::open()
 {
@@ -37,6 +41,47 @@ void OSXClipboardTests::formatConvert_UTF8()
   QCOMPARE(converter.getOSXFormat(), CFSTR("public.utf8-plain-text"));
   QCOMPARE(converter.fromIClipboard("test data\n"), "test data\r");
   QCOMPARE(converter.toIClipboard("test data\r"), "test data\n");
+}
+
+void OSXClipboardTests::preservesEncodedPng()
+{
+  OSXClipboard clipboard;
+  QVERIFY(clipboard.empty());
+  const auto png =
+      QByteArray::fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg==")
+          .toStdString();
+  clipboard.add(IClipboard::Format::PNG, png);
+  QVERIFY(clipboard.has(IClipboard::Format::PNG));
+  QCOMPARE(clipboard.get(IClipboard::Format::PNG), png);
+}
+
+void OSXClipboardTests::roundTripsMultipleFilesAsNativeUrls()
+{
+  QTemporaryDir folder;
+  QVERIFY(folder.isValid());
+  const QList<QString> sourcePaths{
+      folder.filePath(QStringLiteral("file with spaces.txt")), folder.filePath(QStringLiteral("file-\u6d4b\u8bd5.txt"))
+  };
+  for (const auto &path : sourcePaths) {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("clipboard file"), qint64{14});
+  }
+  constexpr qsizetype byteLimit = 4096;
+  const auto packed = ClipboardFiles::pack(sourcePaths, byteLimit);
+  QVERIFY(!packed.empty());
+
+  OSXClipboard writer;
+  QVERIFY(writer.empty());
+  writer.add(IClipboard::Format::Files, packed);
+  QVERIFY(writer.hasFileUrls());
+  QVERIFY(!writer.has(IClipboard::Format::Files));
+
+  OSXClipboard reader(byteLimit);
+  QVERIFY(reader.has(IClipboard::Format::Files));
+  QCOMPARE(reader.filePaths().size(), sourcePaths.size());
+  QCOMPARE(reader.get(IClipboard::Format::Files), packed);
+  QVERIFY(reader.empty());
 }
 
 QTEST_MAIN(OSXClipboardTests)

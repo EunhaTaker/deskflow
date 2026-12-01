@@ -394,8 +394,10 @@ void Client::sendClipboard(ClipboardID id)
   // check time
   if (m_timeClipboard[id] == 0 || clipboard.getTime() != m_timeClipboard[id]) {
     // marshall the data
+    const auto limit = m_maximumClipboardSize * 1024;
+    m_clipboardPaste.offer(clipboard, id, limit);
     std::string data = clipboard.marshall();
-    if (data.size() >= m_maximumClipboardSize * 1024) {
+    if (data.size() >= limit) {
       LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
       return;
     }
@@ -408,6 +410,20 @@ void Client::sendClipboard(ClipboardID id)
       m_dataClipboard[id] = data;
       m_server->onClipboardChanged(id, &clipboard);
     }
+  }
+}
+
+void Client::serveClipboardPaste(uint32_t token)
+{
+  auto data = m_enableClipboard && m_ownClipboard[kClipboardClipboard] ? m_clipboardPaste.get(token) : std::string{};
+  m_server->sendClipboardPaste(token, std::move(data));
+}
+
+void Client::receiveClipboardPaste(uint32_t token, std::string data)
+{
+  if (m_pendingPaste && m_pendingPaste->token() == token) {
+    m_pendingPaste->complete(std::move(data));
+    m_pendingPaste.reset();
   }
 }
 
@@ -496,6 +512,15 @@ bool Client::setupComputer(int16_t protocolMinor)
     m_events->addHandler(EventTypes::ClipboardGrabbed, getEventTarget(), [this](const auto &e) {
       handleClipboardGrabbed(e);
     });
+    m_events->addHandler(EventTypes::ClipboardPasteRequested, getEventTarget(), [this](const auto &e) {
+      auto request = static_cast<const ClipboardPasteEvent *>(e.getDataObject())->request;
+      if (!request->expired() && m_enableClipboard && m_ready) {
+        m_pendingPaste = std::move(request);
+        m_server->requestClipboardPaste(m_pendingPaste->token());
+      } else {
+        request->complete({});
+      }
+    });
   }
   return m_server != nullptr;
 }
@@ -541,6 +566,11 @@ void Client::cleanupConnection()
 
 void Client::cleanupComputer()
 {
+  m_clipboardPaste.clear();
+  if (m_pendingPaste) {
+    m_pendingPaste->complete({});
+    m_pendingPaste.reset();
+  }
   if (m_server != nullptr) {
     if (m_ready) {
       m_computer->disable();
@@ -548,6 +578,7 @@ void Client::cleanupComputer()
     }
     m_events->removeHandler(EventTypes::ComputerShapeChanged, getEventTarget());
     m_events->removeHandler(EventTypes::ClipboardGrabbed, getEventTarget());
+    m_events->removeHandler(EventTypes::ClipboardPasteRequested, getEventTarget());
     delete m_server;
     m_server = nullptr;
   }
@@ -652,6 +683,9 @@ void Client::handleClipboardGrabbed(const Event &event)
   const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
 
   // grab ownership
+  if (info->m_id == kClipboardClipboard) {
+    m_clipboardPaste.clear();
+  }
   m_server->onGrabClipboard(info->m_id);
 
   // we now own the clipboard and it has not been sent to the server

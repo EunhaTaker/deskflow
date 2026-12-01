@@ -51,6 +51,8 @@ public:
   void onInfoChanged();
   bool onGrabClipboard(ClipboardID);
   void onClipboardChanged(ClipboardID, const IClipboard *);
+  void requestClipboardPaste(uint32_t token);
+  void sendClipboardPaste(uint32_t token, std::string data);
 
   //@}
 

@@ -45,6 +45,8 @@ enum class EventTypes : uint32_t
    */
   ClientDisconnectRequested,
 
+  ClipboardPasteRequested,
+
   /// A stream sends this event when \c read() will return with data.
   StreamInputReady,
 

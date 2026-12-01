@@ -28,4 +28,5 @@ static const ClipboardID kClipboardSelection = 1;
 
 // the number of clipboards (i.e. one greater than the last clipboard id)
 static const ClipboardID kClipboardEnd = 2;
+static const ClipboardID kClipboardPaste = kClipboardEnd;
 //@}

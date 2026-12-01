@@ -281,6 +281,13 @@ ServerProxy::ConnectionResult ServerProxy::parseMessage(const uint8_t *code)
     grabClipboard();
   }
 
+  else if (memcmp(code, kMsgClipboardRequest, 4) == 0) {
+    uint32_t token;
+    if (ProtocolUtil::readf(m_stream, kMsgClipboardRequest + 4, &token)) {
+      m_client->serveClipboardPaste(token);
+    }
+  }
+
   else if (memcmp(code, kMsgCScreenSaver, 4) == 0) {
     screensaver();
   }
@@ -541,6 +548,11 @@ void ServerProxy::setClipboard()
   } else if (r == TransferState::Finished) {
     LOG_DEBUG("received clipboard %d size=%zu", id, m_clipboardDataCached.size());
 
+    if (id == kClipboardPaste) {
+      m_client->receiveClipboardPaste(seq, std::exchange(m_clipboardDataCached, {}));
+      return;
+    }
+
     // forward
     Clipboard clipboard;
     clipboard.unmarshall(m_clipboardDataCached, 0);
@@ -552,6 +564,16 @@ void ServerProxy::setClipboard()
   } else if (r == TransferState::Error) {
     requestDisconnect("invalid clipboard data from server");
   }
+}
+
+void ServerProxy::requestClipboardPaste(uint32_t token)
+{
+  ProtocolUtil::writef(m_stream, kMsgClipboardRequest, token);
+}
+
+void ServerProxy::sendClipboardPaste(uint32_t token, std::string data)
+{
+  m_clipboardSender.sendClipboard(std::move(data), kClipboardPaste, token);
 }
 
 void ServerProxy::grabClipboard()

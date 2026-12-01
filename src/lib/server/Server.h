@@ -12,6 +12,7 @@
 #include "base/Stopwatch.h"
 #include "common/NetworkProtocol.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardPaste.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
@@ -199,6 +200,8 @@ public:
   void getClients(std::vector<std::string> &list) const;
   void sendConnectedClientsIpc() const;
   size_t getMaximumClipboardSizeBytes() const;
+  void requestClipboardPaste(BaseClientProxy *requester, uint32_t token);
+  void receiveClipboardPaste(BaseClientProxy *source, uint32_t token, std::string data);
 
   //@}
 
@@ -400,6 +403,14 @@ private:
 
   IEventQueue *m_events = nullptr;
   size_t m_maximumClipboardSize = INT_MAX;
+  ClipboardPasteStore m_clipboardPaste;
+  std::shared_ptr<ClipboardPasteRequest> m_pendingLocalPaste;
+  struct ClipboardPasteRoute
+  {
+    BaseClientProxy *source;
+    uint32_t token;
+  };
+  std::map<BaseClientProxy *, ClipboardPasteRoute> m_clipboardPasteRoutes;
   ClientListener *m_clientListener = nullptr;
   Stopwatch m_switchTwoTapTimer;
 

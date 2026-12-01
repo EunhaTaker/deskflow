@@ -8,6 +8,8 @@
 #include "deskflow/Clipboard.h"
 #include "base/Log.h"
 
+#include <utility>
+
 //
 // Clipboard
 //
@@ -116,4 +118,37 @@ void Clipboard::unmarshall(const std::string &data, Time time)
 std::string Clipboard::marshall() const
 {
   return IClipboard::marshall(this);
+}
+
+std::string Clipboard::take(Format format)
+{
+  std::scoped_lock lock{m_mutex};
+  const auto index = static_cast<int>(format);
+  m_added[index] = false;
+  return std::exchange(m_data[index], {});
+}
+
+std::string Clipboard::marshallForTransfer(size_t byteLimit)
+{
+  {
+    std::scoped_lock lock{m_mutex};
+    const auto bitmap = static_cast<int>(Format::Bitmap);
+    bool hasEncodedImage = false;
+    size_t sizeWithoutBitmap = 4;
+    for (int format = 0; format < static_cast<int>(Format::TotalFormats); ++format) {
+      if (!m_added[format] || format == bitmap) {
+        continue;
+      }
+      sizeWithoutBitmap += 8 + m_data[format].size();
+      hasEncodedImage |= format >= static_cast<int>(Format::PNG) && format <= static_cast<int>(Format::SVG) &&
+                         !m_data[format].empty();
+    }
+    // Preserve the bitmap for older peers when both representations fit.
+    if (m_added[bitmap] && hasEncodedImage && sizeWithoutBitmap <= byteLimit &&
+        8 + m_data[bitmap].size() > byteLimit - sizeWithoutBitmap) {
+      m_added[bitmap] = false;
+      m_data[bitmap].clear();
+    }
+  }
+  return marshall();
 }

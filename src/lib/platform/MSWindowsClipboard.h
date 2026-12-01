@@ -9,7 +9,9 @@
 #pragma once
 
 #include "deskflow/IClipboard.h"
+#include "deskflow/ClipboardPaste.h"
 
+#include <QtGlobal>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -25,7 +27,7 @@ class IMSWindowsClipboardFacade;
 class MSWindowsClipboard : public IClipboard
 {
 public:
-  MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence = std::nullopt);
+  MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence = std::nullopt, qsizetype fileLimit = 0);
   MSWindowsClipboard(HWND window, IMSWindowsClipboardFacade &facade);
   ~MSWindowsClipboard() override;
 
@@ -58,6 +60,10 @@ public:
   std::string get(Format) const override;
 
   void setFacade(IMSWindowsClipboardFacade &facade);
+  static void installOffer(const IClipboard *, ClipboardOffer, std::shared_ptr<ClipboardPasteEndpoint>);
+  static bool ownsOffer();
+  void advertise(ClipboardOffer) const;
+  void render(UINT, const Clipboard &) const;
 
 private:
   void clearConverters();
@@ -73,11 +79,11 @@ private:
 
   HWND m_window;
   const std::optional<DWORD> m_expectedSequence;
+  const qsizetype m_fileLimit;
   mutable std::mutex m_mutex;
   mutable Time m_time;
   mutable std::pair<DWORD, DWORD> m_sequenceRange{};
   ConverterList m_converters;
-  static UINT s_ownershipFormat;
   IMSWindowsClipboardFacade *m_facade;
   bool m_deleteFacade;
 };
