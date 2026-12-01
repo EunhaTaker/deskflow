@@ -22,6 +22,7 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
+#include "deskflow/OptionTypes.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
@@ -31,6 +32,7 @@
 #include <Shlobj.h>
 #include <algorithm>
 #include <comutil.h>
+#include <exception>
 #include <string.h>
 
 // suppress warning about GetVersionEx, which is used indirectly in this
@@ -145,6 +147,9 @@ MSWindowsComputer::~MSWindowsComputer()
   if (m_isEnabled) {
     disable();
   }
+  if (m_clipboardReader.joinable()) {
+    m_clipboardReader.join();
+  }
   m_events->adoptBuffer(nullptr);
   m_events->removeHandler(EventTypes::System, m_events->getSystemTarget());
   delete m_keyState;
@@ -204,6 +209,7 @@ void MSWindowsComputer::disable()
 {
   LOG_DEBUG("disabling %s computer", m_isPrimary ? "primary" : "secondary");
   m_isEnabled = false;
+  resetClipboardSnapshot();
 
   // stop tracking the active desk
   m_desks->disable();
@@ -320,7 +326,26 @@ void MSWindowsComputer::leave()
 
 bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
 {
-  MSWindowsClipboard dst(m_window);
+  if (m_clipboardReader.joinable() || m_pendingClipboardWrite) {
+    // The reader may still hold the native clipboard lock. Retain the newest
+    // write (or ownership claim) until it releases the clipboard.
+    std::unique_ptr<Clipboard> clipboard;
+    if (src != nullptr) {
+      clipboard = std::make_unique<Clipboard>();
+      if (!Clipboard::copy(clipboard.get(), src)) {
+        return false;
+      }
+    }
+    m_pendingClipboardWrite = std::move(clipboard);
+    m_pendingClipboardWriteSequence = GetClipboardSequenceNumber();
+    return true;
+  }
+  return writeClipboard(src);
+}
+
+bool MSWindowsComputer::writeClipboard(const IClipboard *src, std::optional<DWORD> expectedSequence)
+{
+  MSWindowsClipboard dst(m_window, expectedSequence);
   if (src != nullptr) {
     // save clipboard data
     return Clipboard::copy(&dst, src);
@@ -329,31 +354,15 @@ bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
     if (!dst.open(0)) {
       return false;
     }
-    dst.empty();
+    const bool emptied = dst.empty();
     dst.close();
-    return true;
+    return emptied;
   }
 }
 
 void MSWindowsComputer::checkClipboards()
 {
-  // if we think we own the clipboard but we don't then somebody
-  // grabbed the clipboard on this computer without us knowing.
-  // tell the server that this computer grabbed the clipboard.
-  //
-  // this works around bugs in the clipboard viewer chain.
-  // sometimes NT will simply never send WM_DRAWCLIPBOARD
-  // messages for no apparent reason and rebooting fixes the
-  // problem.  since we don't want a broken clipboard until the
-  // next reboot we do this double check.  clipboard ownership
-  // won't be reflected on other computers until we leave but at
-  // least the clipboard itself will work.
-  if (m_ownClipboard && !MSWindowsClipboard::isOwnedByDeskflow()) {
-    LOG_DEBUG("clipboard changed: lost ownership and no notification received");
-    m_ownClipboard = false;
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
-  }
+  startClipboardRead(GetClipboardSequenceNumber());
 }
 
 void MSWindowsComputer::openScreensaver(bool notify)
@@ -401,6 +410,16 @@ void MSWindowsComputer::resetOptions()
 void MSWindowsComputer::setOptions(const OptionsList &options)
 {
   m_desks->setOptions(options);
+  for (size_t i = 0; i + 1 < options.size(); i += 2) {
+    if (options[i] == kOptionClipboardSharing) {
+      m_clipboardSharingEnabled = options[i + 1] != 0;
+    } else if (options[i] == kOptionClipboardSharingSize) {
+      m_clipboardSizeEnabled = static_cast<int32_t>(options[i + 1]) > 0;
+    }
+  }
+  if (!m_clipboardSharingEnabled || !m_clipboardSizeEnabled) {
+    resetClipboardSnapshot();
+  }
 }
 
 void MSWindowsComputer::setSequenceNumber(uint32_t seqNum)
@@ -420,9 +439,20 @@ void *MSWindowsComputer::getEventTarget() const
 
 bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 {
-  MSWindowsClipboard src(m_window);
-  Clipboard::copy(dst, &src);
-  return true;
+  const DWORD sequence = GetClipboardSequenceNumber();
+  if (m_clipboardSnapshot && m_snapshotClipboardSequence == sequence) {
+    return Clipboard::copy(dst, m_clipboardSnapshot.get(), sequence);
+  }
+
+  startClipboardRead(sequence);
+  return false;
+}
+
+bool MSWindowsComputer::hasPendingClipboardRead() const
+{
+  const DWORD sequence = GetClipboardSequenceNumber();
+  return m_isEnabled && m_clipboardSharingEnabled && m_clipboardSizeEnabled && sequence != 0 &&
+         sequence != m_snapshotClipboardSequence && GetClipboardOwner() != m_window;
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -830,7 +860,7 @@ void MSWindowsComputer::sendClipboardEvent(EventTypes type, ClipboardID id)
   }
   info->m_id = id;
   info->m_sequenceNumber = m_sequenceNumber;
-  sendEvent(type, info);
+  m_events->addEvent(Event(type, getEventTarget(), info, Event::EventFlags::DeliverImmediately));
 }
 
 void MSWindowsComputer::handleSystemEvent(const Event &event)
@@ -905,17 +935,24 @@ bool MSWindowsComputer::onPreDispatchPrimary(HWND, UINT message, WPARAM wParam, 
     // save position to compute delta of next motion
     saveMousePosition(static_cast<int32_t>(wParam), static_cast<int32_t>(lParam));
 
-    // we warped the mouse.  discard events until we find the
-    // matching post warp event.  see warpCursorNoFlush() for
-    // where the events are sent.  we discard the matching
-    // post warp event and can be sure we've skipped the warp
-    // event.
+    // A full queue can drop the end marker. Only discard motion when
+    // the next warp marker closes this warp.
     MSG msg;
-    do {
-      GetMessage(&msg, nullptr, DESKFLOW_MSG_MOUSE_MOVE, DESKFLOW_MSG_POST_WARP);
-    } while (msg.message != DESKFLOW_MSG_POST_WARP);
-  }
+    if (!PeekMessage(&msg, nullptr, DESKFLOW_MSG_POST_WARP, DESKFLOW_MSG_PRE_WARP, PM_NOREMOVE) ||
+        msg.message != DESKFLOW_MSG_POST_WARP) {
+      return true;
+    }
+    while (PeekMessage(&msg, nullptr, DESKFLOW_MSG_MOUSE_MOVE, DESKFLOW_MSG_POST_WARP, PM_REMOVE)) {
+      if (msg.message == WM_QUIT) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        break;
+      }
+      if (msg.message == DESKFLOW_MSG_POST_WARP) {
+        break;
+      }
+    }
     return true;
+  }
 
   case DESKFLOW_MSG_POST_WARP:
     LOG_WARN("unmatched post warp");
@@ -936,16 +973,15 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
 {
   switch (msg) {
 
-  case WM_CLIPBOARDUPDATE: {
-    DWORD clipboardSequenceNumber = GetClipboardSequenceNumber();
-    LOG_DEBUG("clipboard update: sequence number %d, current %d", clipboardSequenceNumber, m_clipboardSequenceNumber);
+  case WM_CLIPBOARDUPDATE:
+    checkClipboards();
+    *result = 0;
+    return true;
 
-    if (clipboardSequenceNumber && (clipboardSequenceNumber != m_clipboardSequenceNumber)) {
-      m_clipboardSequenceNumber = clipboardSequenceNumber;
-      onClipboardChange();
-    }
-    return 0; // message processed
-  }
+  case kClipboardReadMessage:
+    onClipboardRead();
+    *result = 0;
+    return true;
 
   case WM_DISPLAYCHANGE:
     return onDisplayChange();
@@ -1344,27 +1380,123 @@ bool MSWindowsComputer::onDisplayChange()
   return true;
 }
 
-void MSWindowsComputer::onClipboardChange()
+void MSWindowsComputer::startClipboardRead(DWORD sequence) const
 {
-  // now notify client that somebody changed the clipboard (unless
-  // we're the owner).
-  if (!MSWindowsClipboard::isOwnedByDeskflow()) {
-    if (m_ownClipboard) {
-      LOG_DEBUG("clipboard changed: lost ownership");
-      m_ownClipboard = false;
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
-    }
-  } else if (!m_ownClipboard) {
-    LOG_DEBUG("clipboard changed: %s owned", kAppId);
-    m_ownClipboard = true;
+  if (!m_isEnabled || !m_clipboardSharingEnabled || !m_clipboardSizeEnabled) {
+    return;
   }
+
+  if (sequence == 0 || sequence == m_snapshotClipboardSequence || GetClipboardOwner() == m_window) {
+    return;
+  }
+
+  if (m_clipboardReader.joinable() || m_pendingClipboardWrite) {
+    return;
+  }
+
+  // A clipboard owner can render data synchronously when it is requested.
+  // Keep that work off the thread that handles keyboard and mouse input.
+  try {
+    m_discardClipboardRead = false;
+    m_clipboardReader = std::thread([this] {
+      std::unique_ptr<Clipboard> snapshot;
+      std::pair<DWORD, DWORD> sequenceRange{};
+      try {
+        snapshot = std::make_unique<Clipboard>();
+        MSWindowsClipboard source(nullptr);
+        if (Clipboard::copy(snapshot.get(), &source)) {
+          sequenceRange = source.sequenceRange();
+        } else {
+          snapshot.reset();
+        }
+      } catch (const std::exception &e) {
+        CloseClipboard();
+        snapshot.reset();
+        LOG_WARN("failed to read Windows clipboard: %s", e.what());
+      }
+      m_readingClipboard = std::move(snapshot);
+      m_clipboardReadSequenceRange = sequenceRange;
+      m_clipboardReadReady = true;
+      PostMessage(m_window, kClipboardReadMessage, 0, 0);
+    });
+  } catch (const std::exception &e) {
+    LOG_WARN("failed to start Windows clipboard reader: %s", e.what());
+  }
+}
+
+void MSWindowsComputer::onClipboardRead()
+{
+  if (!m_clipboardReadReady) {
+    return;
+  }
+
+  m_clipboardReader.join();
+  m_clipboardReadReady = false;
+  auto snapshot = std::move(m_readingClipboard);
+  if (!m_isEnabled || !m_clipboardSharingEnabled || !m_clipboardSizeEnabled) {
+    return;
+  }
+
+  const DWORD sequence = GetClipboardSequenceNumber();
+  const auto [readStart, readEnd] = m_clipboardReadSequenceRange;
+  // Rendering delayed formats can advance the sequence during the same read.
+  if (m_pendingClipboardWrite && readEnd != 0 && sequence == readEnd &&
+      m_pendingClipboardWriteSequence - readStart <= readEnd - readStart) {
+    m_pendingClipboardWriteSequence = readEnd;
+  }
+  if (retryClipboardWrite(sequence)) {
+    return;
+  }
+
+  if (m_discardClipboardRead || readEnd == 0 || readEnd != sequence) {
+    if (readEnd != 0 && readEnd != sequence) {
+      checkClipboards();
+    }
+    return;
+  }
+
+  if (GetClipboardOwner() == m_window) {
+    checkClipboards();
+    return;
+  }
+
+  if (snapshot) {
+    m_clipboardSnapshot = std::move(snapshot);
+    m_snapshotClipboardSequence = sequence;
+    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
+  }
+}
+
+bool MSWindowsComputer::retryClipboardWrite(DWORD sequence)
+{
+  if (!m_pendingClipboardWrite || m_clipboardReader.joinable()) {
+    return false;
+  }
+  if (m_pendingClipboardWriteSequence != sequence) {
+    // A newer local copy supersedes the waiting remote write.
+    m_pendingClipboardWrite.reset();
+    return false;
+  }
+  if (writeClipboard(m_pendingClipboardWrite->get(), sequence)) {
+    resetClipboardSnapshot();
+  }
+  return true;
+}
+
+void MSWindowsComputer::resetClipboardSnapshot()
+{
+  m_clipboardSnapshot.reset();
+  m_snapshotClipboardSequence = 0;
+  m_discardClipboardRead = true;
+  m_pendingClipboardWrite.reset();
 }
 
 void MSWindowsComputer::warpCursorNoFlush(int32_t x, int32_t y)
 {
   // send an event that we can recognize before the mouse warp
-  PostThreadMessage(GetCurrentThreadId(), DESKFLOW_MSG_PRE_WARP, x, y);
+  const auto threadId = GetCurrentThreadId();
+  const bool preWarpPosted = PostThreadMessage(threadId, DESKFLOW_MSG_PRE_WARP, x, y) != 0;
 
   // warp mouse.  hopefully this inserts a mouse motion event
   // between the previous message and the following message.
@@ -1411,7 +1543,9 @@ void MSWindowsComputer::warpCursorNoFlush(int32_t x, int32_t y)
   Arch::sleep(0.0);
 
   // send an event that we can recognize after the mouse warp
-  PostThreadMessage(GetCurrentThreadId(), DESKFLOW_MSG_POST_WARP, 0, 0);
+  if (preWarpPosted) {
+    PostThreadMessage(threadId, DESKFLOW_MSG_POST_WARP, 0, 0);
+  }
 }
 
 void MSWindowsComputer::nextMark()
@@ -1447,29 +1581,15 @@ void MSWindowsComputer::updateComputerShape()
 
 void MSWindowsComputer::handleFixes()
 {
-  // fix clipboard chain
-  fixClipboardViewer();
+  onClipboardRead();
+  if (!retryClipboardWrite(GetClipboardSequenceNumber())) {
+    checkClipboards();
+  }
 
   // update keys if keyboard layouts have changed
   if (m_keyState->didGroupsChange()) {
     updateKeys();
   }
-}
-
-void MSWindowsComputer::fixClipboardViewer()
-{
-  // XXX -- disable this code for now.  somehow it can cause an infinite
-  // recursion in the WM_DRAWCLIPBOARD handler.  either we're sending
-  // the message to our own window or some window farther down the chain
-  // forwards the message to our window or a window farther up the chain.
-  // i'm not sure how that could happen.  the m_nextClipboardWindow = nullptr
-  // was not in the code that infinite loops and may fix the bug but i
-  // doubt it.
-  /*
-      ChangeClipboardChain(m_window, m_nextClipboardWindow);
-      m_nextClipboardWindow = nullptr;
-      m_nextClipboardWindow = SetClipboardViewer(m_window);
-  */
 }
 
 void MSWindowsComputer::enableSpecialKeys(bool enable) const

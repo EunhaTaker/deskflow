@@ -79,6 +79,11 @@ bool PrimaryClient::getClipboard(ClipboardID id, IClipboard *clipboard) const
   return m_computer->getClipboard(id, clipboard);
 }
 
+bool PrimaryClient::hasPendingClipboardRead() const
+{
+  return m_computer->hasPendingClipboardRead();
+}
+
 void PrimaryClient::getShape(int32_t &x, int32_t &y, int32_t &width, int32_t &height) const
 {
   m_computer->getShape(x, y, width, height);

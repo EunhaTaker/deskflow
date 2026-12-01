@@ -20,7 +20,6 @@
 #include "deskflow/App.h"
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
-#include "mt/Thread.h"
 #include "platform/MSWindowsComputer.h"
 
 #include <Windows.h>
@@ -109,7 +108,6 @@ int AppUtilWindows::run()
   ArchMiscWindows::setInstanceWin32(GetModuleHandle(nullptr));
 
   MSWindowsComputer::init(ArchMiscWindows::instanceWin32());
-  Thread::getCurrentThread().setPriority(-14);
 
   StartupFunc startup;
   if (ArchMiscWindows::wasLaunchedAsService()) {

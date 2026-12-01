@@ -399,6 +399,11 @@ bool Computer::getClipboard(ClipboardID id, IClipboard *clipboard) const
   return m_computer->getClipboard(id, clipboard);
 }
 
+bool Computer::hasPendingClipboardRead() const
+{
+  return m_computer->hasPendingClipboardRead();
+}
+
 void Computer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
 {
   m_computer->getShape(x, y, w, h);

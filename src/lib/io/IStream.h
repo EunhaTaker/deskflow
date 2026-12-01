@@ -102,6 +102,12 @@ public:
   */
   virtual uint32_t getSize() const = 0;
 
+  //! Return whether buffered output is still waiting to be sent.
+  virtual bool hasPendingOutput() const
+  {
+    return false;
+  }
+
   //@}
 };
 

@@ -20,6 +20,9 @@ private Q_SLOTS:
   void handleData_incompleteMessage_queuesDisconnectRequest();
   void parseHandshakeMessage_protocolError_queuesRefusalRequest();
 
+  void onClipboardChanged_largeClipboard_waitsForOutputToDrain();
+  void onClipboardChanged_queuedCopies_coalescesOnlyPendingData();
+
 private:
   Log m_log;
 };

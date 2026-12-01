@@ -12,12 +12,18 @@
 #include "platform/MSWindowsHook.h"
 #include "platform/MSWindowsPowerManager.h"
 
+#include <atomic>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
+#include <thread>
+#include <utility>
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
+class Clipboard;
 class EventQueueTimer;
 class MSWindowsDesks;
 class MSWindowsKeyState;
@@ -57,6 +63,7 @@ public:
   // IComputer overrides
   void *getEventTarget() const override;
   bool getClipboard(ClipboardID id, IClipboard *) const override;
+  bool hasPendingClipboardRead() const override;
   void getShape(int32_t &x, int32_t &y, int32_t &width, int32_t &height) const override;
   void getCursorPos(int32_t &x, int32_t &y) const override;
 
@@ -173,7 +180,11 @@ private: // HACK
   bool onMouseWheel(int32_t xDelta, int32_t yDelta);
   bool onScreensaver(bool activated);
   bool onDisplayChange();
-  void onClipboardChange();
+  void startClipboardRead(DWORD sequence) const;
+  void onClipboardRead();
+  void resetClipboardSnapshot();
+  bool writeClipboard(const IClipboard *src, std::optional<DWORD> expectedSequence = std::nullopt);
+  bool retryClipboardWrite(DWORD sequence);
 
   // warp cursor without discarding queued events
   void warpCursorNoFlush(int32_t x, int32_t y);
@@ -189,9 +200,6 @@ private: // HACK
 
   // fix timer callback
   void handleFixes();
-
-  // fix the clipboard viewer chain
-  void fixClipboardViewer();
 
   // enable/disable special key combinations so we can catch/pass them
   void enableSpecialKeys(bool) const;
@@ -298,11 +306,20 @@ private:
   bool m_screensaverNotify = false;
   bool m_screensaverActive = false;
 
-  // clipboard stuff.  our window is used mainly as a clipboard
-  // owner and as a link in the clipboard viewer chain.
+  // The same window owns the shared clipboard and receives its change notifications.
   HWND m_window = nullptr;
-  DWORD m_clipboardSequenceNumber = 0;
-  bool m_ownClipboard = false;
+  bool m_clipboardSharingEnabled = true;
+  bool m_clipboardSizeEnabled = true;
+  static constexpr UINT kClipboardReadMessage = WM_APP + 0x0020;
+  mutable std::thread m_clipboardReader;
+  mutable std::atomic_bool m_clipboardReadReady{false};
+  mutable std::unique_ptr<Clipboard> m_readingClipboard;
+  mutable bool m_discardClipboardRead = false;
+  mutable std::pair<DWORD, DWORD> m_clipboardReadSequenceRange{};
+  std::unique_ptr<Clipboard> m_clipboardSnapshot;
+  DWORD m_snapshotClipboardSequence = 0;
+  std::optional<std::unique_ptr<Clipboard>> m_pendingClipboardWrite;
+  DWORD m_pendingClipboardWriteSequence = 0;
 
   // one desk per desktop and a cond var to communicate with it
   MSWindowsDesks *m_desks = nullptr;

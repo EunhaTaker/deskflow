@@ -20,8 +20,9 @@
 
 UINT MSWindowsClipboard::s_ownershipFormat = 0;
 
-MSWindowsClipboard::MSWindowsClipboard(HWND window)
+MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence)
     : m_window(window),
+      m_expectedSequence(expectedSequence),
       m_time(0),
       m_facade(new MSWindowsClipboardFacade()),
       m_deleteFacade(true)
@@ -125,8 +126,14 @@ bool MSWindowsClipboard::open(Time time) const
 
   for (int i = 0; i < kMaxRetries; ++i) {
     if (OpenClipboard(m_window)) {
+      const DWORD sequence = GetClipboardSequenceNumber();
+      if (m_expectedSequence && sequence != *m_expectedSequence) {
+        CloseClipboard();
+        return false;
+      }
       std::scoped_lock lock{m_mutex};
       m_time = time;
+      m_sequenceRange = {sequence, 0};
       return true;
     }
 
@@ -143,6 +150,10 @@ bool MSWindowsClipboard::open(Time time) const
 void MSWindowsClipboard::close() const
 {
   LOG_DEBUG("close clipboard");
+  {
+    std::scoped_lock lock{m_mutex};
+    m_sequenceRange.second = GetClipboardSequenceNumber();
+  }
   CloseClipboard();
 }
 
@@ -150,6 +161,12 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 {
   std::scoped_lock lock{m_mutex};
   return m_time;
+}
+
+std::pair<DWORD, DWORD> MSWindowsClipboard::sequenceRange() const
+{
+  std::scoped_lock lock{m_mutex};
+  return m_sequenceRange;
 }
 
 bool MSWindowsClipboard::has(Format format) const

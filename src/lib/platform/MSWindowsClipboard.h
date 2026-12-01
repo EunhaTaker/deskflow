@@ -11,6 +11,8 @@
 #include "deskflow/IClipboard.h"
 
 #include <mutex>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -23,7 +25,7 @@ class IMSWindowsClipboardFacade;
 class MSWindowsClipboard : public IClipboard
 {
 public:
-  MSWindowsClipboard(HWND window);
+  MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence = std::nullopt);
   MSWindowsClipboard(HWND window, IMSWindowsClipboardFacade &facade);
   ~MSWindowsClipboard() override;
 
@@ -51,6 +53,7 @@ public:
   bool open(Time) const override;
   void close() const override;
   Time getTime() const override;
+  std::pair<DWORD, DWORD> sequenceRange() const;
   bool has(Format) const override;
   std::string get(Format) const override;
 
@@ -69,8 +72,10 @@ private:
   using ConverterList = std::vector<IMSWindowsClipboardConverter *>;
 
   HWND m_window;
+  const std::optional<DWORD> m_expectedSequence;
   mutable std::mutex m_mutex;
   mutable Time m_time;
+  mutable std::pair<DWORD, DWORD> m_sequenceRange{};
   ConverterList m_converters;
   static UINT s_ownershipFormat;
   IMSWindowsClipboardFacade *m_facade;

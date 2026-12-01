@@ -43,6 +43,12 @@ public:
   */
   virtual bool getClipboard(ClipboardID id, IClipboard *) const = 0;
 
+  //! Whether entering this computer should preserve a local copy still being read.
+  virtual bool hasPendingClipboardRead() const
+  {
+    return false;
+  }
+
   //! Get computer shape
   /*!
   Return the position of the upper-left corner of the computer in \c x and
