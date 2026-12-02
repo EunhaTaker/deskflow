@@ -12,6 +12,7 @@
 #include "platform/OSXClipboard.h"
 #include "platform/OSXClipboardUTF8Converter.h"
 
+#include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 
@@ -55,11 +56,11 @@ void OSXClipboardTests::preservesEncodedPng()
   QCOMPARE(clipboard.get(IClipboard::Format::PNG), png);
 }
 
-void OSXClipboardTests::roundTripsMultipleFilesAsNativeUrls()
+void OSXClipboardTests::roundTripsFilesAndFolderAsNativeUrls()
 {
   QTemporaryDir folder;
   QVERIFY(folder.isValid());
-  const QList<QString> sourcePaths{
+  QList<QString> sourcePaths{
       folder.filePath(QStringLiteral("file with spaces.txt")), folder.filePath(QStringLiteral("file-\u6d4b\u8bd5.txt"))
   };
   for (const auto &path : sourcePaths) {
@@ -67,6 +68,8 @@ void OSXClipboardTests::roundTripsMultipleFilesAsNativeUrls()
     QVERIFY(file.open(QIODevice::WriteOnly));
     QCOMPARE(file.write("clipboard file"), qint64{14});
   }
+  QVERIFY(QDir(folder.path()).mkpath(QStringLiteral("folder with spaces/empty")));
+  sourcePaths.append(folder.filePath(QStringLiteral("folder with spaces")));
   constexpr qsizetype byteLimit = 4096;
   const auto packed = ClipboardFiles::pack(sourcePaths, byteLimit);
   QVERIFY(!packed.empty());
@@ -79,7 +82,10 @@ void OSXClipboardTests::roundTripsMultipleFilesAsNativeUrls()
 
   OSXClipboard reader(byteLimit);
   QVERIFY(reader.has(IClipboard::Format::Files));
-  QCOMPARE(reader.filePaths().size(), sourcePaths.size());
+  const auto pastedPaths = reader.filePaths();
+  QCOMPARE(pastedPaths.size(), sourcePaths.size());
+  QVERIFY(pastedPaths.back().endsWith(u'/'));
+  QVERIFY(QDir(pastedPaths.back()).exists(QStringLiteral("empty")));
   QCOMPARE(reader.get(IClipboard::Format::Files), packed);
   QVERIFY(reader.empty());
 }

@@ -17,18 +17,26 @@
 #include <QtEndian>
 #include <algorithm>
 #include <deque>
+#include <filesystem>
+#include <limits>
+#include <optional>
 #include <vector>
 
 namespace {
 
 constexpr std::string_view signature = "DFL1";
 constexpr size_t maxNameBytes = 255 * 4;
+// Directory entries use the length field to mark a child count followed by nested entries.
+constexpr quint32 directoryMarker = std::numeric_limits<quint32>::max();
+constexpr size_t maxEntryCount = 8192;
+constexpr unsigned maxDepth = 64;
 constexpr size_t retainedTransfers = 16;
 
 struct FileEntry
 {
   QString name;
-  std::string_view contents;
+  std::optional<std::string_view> contents;
+  std::vector<FileEntry> children;
 };
 
 bool isPortableName(const QString &name)
@@ -62,6 +70,104 @@ bool readSize(std::string_view &data, quint32 &size)
   return true;
 }
 
+bool packEntry(const QFileInfo &info, std::string &data, size_t limit, size_t &entriesLeft, unsigned depth)
+{
+  const auto name = info.fileName();
+  if (depth > maxDepth || entriesLeft == 0 || info.isSymLink() || info.isJunction() || !isPortableName(name)) {
+    return false;
+  }
+  --entriesLeft;
+
+  const auto nameBytes = name.toUtf8();
+  const auto headerSize = 2 * sizeof(quint32) + static_cast<size_t>(nameBytes.size());
+  if (headerSize > limit - data.size()) {
+    return false;
+  }
+  const auto available = limit - data.size() - headerSize;
+  appendSize(data, static_cast<quint32>(nameBytes.size()));
+
+  if (info.isDir()) {
+    if (sizeof(quint32) > available) {
+      return false;
+    }
+    appendSize(data, directoryMarker);
+    data.append(nameBytes.constData(), static_cast<size_t>(nameBytes.size()));
+    const auto countOffset = data.size();
+    appendSize(data, 0);
+
+    quint32 childCount = 0;
+    std::error_code error;
+    std::filesystem::directory_iterator child(info.filesystemFilePath(), error);
+    const std::filesystem::directory_iterator end;
+    while (!error && child != end) {
+      if (!packEntry(QFileInfo(child->path()), data, limit, entriesLeft, depth + 1)) {
+        return false;
+      }
+      ++childCount;
+      child.increment(error);
+    }
+    qToBigEndian(childCount, data.data() + countOffset);
+    return !error;
+  }
+
+  QFile file(info.filePath());
+  if (!info.isFile() || !file.open(QIODevice::ReadOnly)) {
+    return false;
+  }
+  const auto size = file.size();
+  if (size < 0 || static_cast<size_t>(size) > available) {
+    return false;
+  }
+  const auto contents = file.read(size);
+  if (contents.size() != size || file.error() != QFileDevice::NoError || !file.atEnd()) {
+    return false;
+  }
+  appendSize(data, static_cast<quint32>(size));
+  data.append(nameBytes.constData(), static_cast<size_t>(nameBytes.size()));
+  data.append(contents.constData(), static_cast<size_t>(size));
+  return true;
+}
+
+std::optional<FileEntry> unpackEntry(std::string_view &data, size_t &entriesLeft, unsigned depth)
+{
+  quint32 nameSize, contentSize;
+  if (depth > maxDepth || entriesLeft == 0 || !readSize(data, nameSize) || !readSize(data, contentSize) ||
+      nameSize > maxNameBytes || nameSize > data.size()) {
+    return {};
+  }
+  --entriesLeft;
+
+  QStringDecoder decode(
+      QStringDecoder::Utf8, QStringConverter::Flag::Stateless | QStringConverter::Flag::ConvertInitialBom
+  );
+  FileEntry entry{decode(QByteArrayView(data.data(), nameSize)), {}, {}};
+  if (decode.hasError() || !isPortableName(entry.name)) {
+    return {};
+  }
+  data.remove_prefix(nameSize);
+  if (contentSize != directoryMarker) {
+    if (contentSize > data.size()) {
+      return {};
+    }
+    entry.contents = data.substr(0, contentSize);
+    data.remove_prefix(contentSize);
+    return entry;
+  }
+
+  quint32 childCount;
+  if (!readSize(data, childCount) || childCount > entriesLeft) {
+    return {};
+  }
+  for (quint32 i = 0; i < childCount; ++i) {
+    auto child = unpackEntry(data, entriesLeft, depth + 1);
+    if (!child) {
+      return {};
+    }
+    entry.children.push_back(std::move(*child));
+  }
+  return entry;
+}
+
 std::vector<FileEntry> unpack(std::string_view data)
 {
   if (data.size() > ClipboardFiles::maxPayloadSize || !data.starts_with(signature)) {
@@ -73,23 +179,48 @@ std::vector<FileEntry> unpack(std::string_view data)
   if (!readSize(data, count) || count == 0 || count > ClipboardFiles::maxFileCount) {
     return {};
   }
+  size_t entriesLeft = maxEntryCount;
   std::vector<FileEntry> files;
   files.reserve(count);
   for (quint32 i = 0; i < count; ++i) {
-    quint32 nameSize, contentSize;
-    if (!readSize(data, nameSize) || !readSize(data, contentSize) || nameSize > maxNameBytes ||
-        nameSize > data.size() || contentSize > data.size() - nameSize) {
+    auto entry = unpackEntry(data, entriesLeft, 0);
+    if (!entry) {
       return {};
     }
-    QStringDecoder decode(QStringDecoder::Utf8, QStringConverter::Flag::Stateless | QStringConverter::Flag::ConvertInitialBom);
-    QString name = decode(QByteArrayView(data.data(), nameSize));
-    if (decode.hasError() || !isPortableName(name)) {
-      return {};
-    }
-    files.push_back({std::move(name), data.substr(nameSize, contentSize)});
-    data.remove_prefix(static_cast<size_t>(nameSize) + contentSize);
+    files.push_back(std::move(*entry));
   }
   return data.empty() ? files : std::vector<FileEntry>{};
+}
+
+bool writeEntry(const FileEntry &entry, const QDir &parent)
+{
+  const auto path = parent.filePath(entry.name);
+  if (entry.contents) {
+    QFile file(path);
+    const auto size = static_cast<qint64>(entry.contents->size());
+    return file.open(QIODevice::WriteOnly | QIODevice::NewOnly) && file.write(entry.contents->data(), size) == size &&
+           file.flush();
+  }
+  if (!parent.mkdir(entry.name)) {
+    return false;
+  }
+  const QDir directory(path);
+  return std::ranges::all_of(entry.children, [&](const auto &child) { return writeEntry(child, directory); });
+}
+
+bool stagedEntryExists(const FileEntry &entry, const QString &path)
+{
+  const QFileInfo info(path);
+  if (info.isSymLink() || info.isJunction()) {
+    return false;
+  }
+  if (entry.contents) {
+    return info.isFile() && info.size() == static_cast<qint64>(entry.contents->size());
+  }
+  const QDir directory(path);
+  return info.isDir() && std::ranges::all_of(entry.children, [&](const auto &child) {
+           return stagedEntryExists(child, directory.filePath(child.name));
+         });
 }
 
 } // namespace
@@ -102,31 +233,11 @@ std::string ClipboardFiles::pack(const QList<QString> &paths, qsizetype byteLimi
   std::string data(signature);
   appendSize(data, static_cast<quint32>(paths.size()));
   const auto limit = static_cast<size_t>(std::min(byteLimit, maxPayloadSize));
+  size_t entriesLeft = maxEntryCount;
   for (const auto &path : paths) {
-    const QFileInfo info(path);
-    const auto name = info.fileName();
-    if (!info.isFile() || info.isSymLink() || !isPortableName(name)) {
+    if (path.isEmpty() || !packEntry(QFileInfo(QDir::cleanPath(path)), data, limit, entriesLeft, 0)) {
       return {};
     }
-
-    const auto nameBytes = name.toUtf8();
-    const auto headerSize = 2 * sizeof(quint32) + static_cast<size_t>(nameBytes.size());
-    QFile file(path);
-    if (headerSize > limit - data.size() || !file.open(QIODevice::ReadOnly)) {
-      return {};
-    }
-    const auto size = file.size();
-    if (size < 0 || static_cast<size_t>(size) > limit - data.size() - headerSize) {
-      return {};
-    }
-    const auto contents = file.read(size);
-    if (contents.size() != size || file.error() != QFileDevice::NoError || !file.atEnd()) {
-      return {};
-    }
-    appendSize(data, static_cast<quint32>(nameBytes.size()));
-    appendSize(data, static_cast<quint32>(size));
-    data.append(nameBytes.constData(), static_cast<size_t>(nameBytes.size()));
-    data.append(contents.constData(), static_cast<size_t>(size));
   }
   return data;
 }
@@ -154,7 +265,7 @@ QList<QString> ClipboardFiles::materialize(std::string_view data)
     return {};
   }
   const auto digest = QCryptographicHash::hash(QByteArrayView(data.data(), data.size()), QCryptographicHash::Sha256);
-  if (digest == lastDigest && std::ranges::all_of(lastPaths, [](const auto &path) { return QFileInfo::exists(path); })) {
+  if (digest == lastDigest && std::ranges::equal(files, lastPaths, stagedEntryExists)) {
     return lastPaths;
   }
 
@@ -168,14 +279,11 @@ QList<QString> ClipboardFiles::materialize(std::string_view data)
     if (!QDir(transfer.path()).mkdir(folder)) {
       return {};
     }
-    const auto path = transfer.filePath(folder + u'/' + entry.name);
-    QFile file(path);
-    const auto size = static_cast<qint64>(entry.contents.size());
-    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) || file.write(entry.contents.data(), size) != size ||
-        !file.flush()) {
+    const QDir parent(transfer.filePath(folder));
+    if (!writeEntry(entry, parent)) {
       return {};
     }
-    paths.push_back(path);
+    paths.push_back(parent.filePath(entry.name));
   }
   transfer.setAutoRemove(false);
   recentDirectories.push_back(transfer.path());

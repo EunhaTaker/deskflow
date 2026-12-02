@@ -11,6 +11,7 @@
 #include "deskflow/IClipboard.h"
 
 #include <Carbon/Carbon.h>
+#include <QByteArray>
 #include <QList>
 #include <QString>
 #include <vector>
@@ -39,6 +40,7 @@ public:
   bool synchronize();
   bool hasFileUrls() const;
   QList<QString> filePaths() const;
+  static QByteArray encodeFileUrl(const QString &path);
 
 private:
   void clearConverters();

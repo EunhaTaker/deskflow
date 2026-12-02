@@ -16,6 +16,7 @@
 #include "platform/OSXClipboardUTF16Converter.h"
 #include "platform/OSXClipboardUTF8Converter.h"
 
+#include <QFileInfo>
 #include <QUrl>
 
 #include <algorithm>
@@ -35,7 +36,7 @@ bool hasFileUrl(PasteboardRef pasteboard, PasteboardItemID item)
 void putFileUrls(PasteboardRef pasteboard, const QList<QString> &paths)
 {
   for (qsizetype index = 0; index < paths.size(); ++index) {
-    const auto url = QUrl::fromLocalFile(paths.at(index)).toEncoded();
+    const auto url = OSXClipboard::encodeFileUrl(paths.at(index));
     const FileUrlData data(
         CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(url.constData()), url.size()), &CFRelease
     );
@@ -335,6 +336,11 @@ bool OSXClipboard::hasFileUrls() const
     }
   }
   return false;
+}
+
+QByteArray OSXClipboard::encodeFileUrl(const QString &path)
+{
+  return QUrl::fromLocalFile(QFileInfo(path).isDir() ? path + u'/' : path).toEncoded();
 }
 
 QList<QString> OSXClipboard::filePaths() const

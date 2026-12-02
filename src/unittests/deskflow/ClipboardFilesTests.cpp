@@ -18,6 +18,7 @@ class ClipboardFilesTests : public QObject
 
 private Q_SLOTS:
   void roundTrip();
+  void roundTripsFoldersWithFiles();
   void rejectsInvalidTransfer();
 };
 
@@ -60,7 +61,7 @@ void ClipboardFilesTests::rejectsInvalidTransfer()
 {
   const QTemporaryDir source;
   QVERIFY(source.isValid());
-  QVERIFY(ClipboardFiles::pack({source.path()}, 1024).empty());
+  QVERIFY(ClipboardFiles::pack({source.filePath(QStringLiteral("missing"))}, 1024).empty());
   const auto input = source.filePath(QStringLiteral("filename"));
   {
     QFile file(input);
@@ -76,6 +77,48 @@ void ClipboardFilesTests::rejectsInvalidTransfer()
   QVERIFY(ClipboardFiles::materialize(payload).empty());
   payload.replace(offset, 8, "CON .bin");
   QVERIFY(ClipboardFiles::materialize(payload).empty());
+}
+
+void ClipboardFilesTests::roundTripsFoldersWithFiles()
+{
+  const QTemporaryDir source;
+  QVERIFY(source.isValid());
+  const auto folder = source.filePath(QStringLiteral("资料夹"));
+  QVERIFY(QDir(folder).mkpath(QStringLiteral("nested/empty")));
+  const auto topLevelFile = source.filePath(QStringLiteral("file.txt"));
+  for (const auto &path : {topLevelFile, QDir(folder).filePath(QStringLiteral("nested/file.txt"))}) {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("contents"), 8);
+  }
+
+  const QList<QString> input{folder + u'/', topLevelFile};
+  const auto payload = ClipboardFiles::pack(input, 1024);
+  QCOMPARE(ClipboardFiles::count(payload), 2);
+  const auto output = ClipboardFiles::materialize(payload);
+  QCOMPARE(output.size(), 2);
+  QCOMPARE(QFileInfo(output.front()).fileName(), QFileInfo(folder).fileName());
+  const QDir copied(output.front());
+  QVERIFY(QFileInfo(copied.filePath(QStringLiteral("nested/empty"))).isDir());
+  for (const auto &path : {copied.filePath(QStringLiteral("nested/file.txt")), output.back()}) {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray("contents"));
+  }
+  QVERIFY(ClipboardFiles::pack(input, static_cast<qsizetype>(payload.size() - 1)).empty());
+  QCOMPARE(ClipboardFiles::materialize(payload), output);
+
+  QVERIFY(QFile::remove(copied.filePath(QStringLiteral("nested/file.txt"))));
+  const auto restored = ClipboardFiles::materialize(payload);
+  QCOMPARE(restored.size(), 2);
+  QVERIFY(QFileInfo(QDir(restored.front()).filePath(QStringLiteral("nested/file.txt"))).isFile());
+
+  auto malformed = payload;
+  const auto nameOffset = malformed.find("nested");
+  QVERIFY(nameOffset != std::string::npos);
+  malformed.replace(nameOffset, 6, "../bad");
+  QCOMPARE(ClipboardFiles::count(malformed), 0);
+  QVERIFY(ClipboardFiles::materialize(malformed).empty());
 }
 
 QTEST_APPLESS_MAIN(ClipboardFilesTests)

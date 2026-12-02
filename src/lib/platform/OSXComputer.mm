@@ -40,7 +40,6 @@
 #include <AppKit/NSPasteboard.h>
 #include <AvailabilityMacros.h>
 #include <QCoreApplication>
-#include <QUrl>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -116,7 +115,7 @@ struct MacClipboardOffer
       if (m_index >= m_offer->paths->size()) {
         return;
       }
-      data = QUrl::fromLocalFile(m_offer->paths->at(m_index)).toEncoded().toStdString();
+      data = OSXClipboard::encodeFileUrl(m_offer->paths->at(m_index)).toStdString();
     } else if (format == ClipboardFormat::Bitmap) {
       data = OSXClipboardBMPConverter().fromIClipboard(data);
     }

@@ -17,7 +17,7 @@ private Q_SLOTS:
   void formatConvert_UTF8();
   void preservesEncodedPng();
 
-  void roundTripsMultipleFilesAsNativeUrls();
+  void roundTripsFilesAndFolderAsNativeUrls();
 
 private:
   Log m_log;
