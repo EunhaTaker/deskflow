@@ -87,6 +87,19 @@ After configuring you should be able to run make to build all targets.
 
  Running `cmake --install build` will install to the `CMAKE_INSTALL_PREFIX`
 
+### Stage a macOS app for local use
+
+Keep `BUILD_OSX_BUNDLE` and `BUILD_INSTALLER` enabled. After building, install into a staging directory to produce an app you can move into `/Applications`. Use a fresh staging directory when changing Qt versions so the bundle picks up the new frameworks.
+
+```sh
+cmake --install build --prefix "$PWD/dist"
+codesign --verify --deep --strict "$PWD/dist/Deskflow.app"
+```
+
+`dist/Deskflow.app` contains the Qt frameworks and plugins for the GUI and `deskflow-core`. The app in `build/bin` uses Qt from the build environment.
+
+Without a signing identity, the staged bundle uses an ad-hoc signature. When replacing a copy signed with a different identity, grant Local Network or Accessibility access to the new copy if macOS prompts you.
+
 ## Making Deskflow packages
 
  Deskflow can generate several packages using `cpack`.

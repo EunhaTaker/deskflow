@@ -38,6 +38,7 @@
 
 #include <AppKit/NSEvent.h>
 #include <AppKit/NSPasteboard.h>
+#include <AppKit/NSPasteboardItem.h>
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
 #include <QCoreApplication>
