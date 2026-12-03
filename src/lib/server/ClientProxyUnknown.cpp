@@ -177,6 +177,13 @@ void ClientProxyUnknown::initProxy(const std::string &name, int major, int minor
       m_proxy = new ClientProxy1_8(name, m_stream, m_server, m_events);
       break;
 
+    case 9: {
+      auto *proxy = new ClientProxy1_8(name, m_stream, m_server, m_events);
+      proxy->enableClipboardMedia();
+      m_proxy = proxy;
+      break;
+    }
+
     default:
       break;
     }

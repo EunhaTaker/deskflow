@@ -6,23 +6,13 @@
 
 #pragma once
 
-#include "platform/MSWindowsClipboard.h"
-
 #include <QList>
 #include <QString>
+#include <windows.h>
 
-class MSWindowsClipboardFiles final : public IMSWindowsClipboardConverter
+class MSWindowsClipboardFiles final
 {
 public:
-  explicit MSWindowsClipboardFiles(qsizetype byteLimit);
-
-  IClipboard::Format getFormat() const override;
-  UINT getWin32Format() const override;
-  HANDLE fromIClipboard(const std::string &data) const override;
-  std::string toIClipboard(HANDLE data) const override;
-
   static QList<QString> pathsFromHandle(HANDLE data);
-
-private:
-  const qsizetype m_byteLimit;
+  static HANDLE handleFromPaths(const QList<QString> &paths);
 };

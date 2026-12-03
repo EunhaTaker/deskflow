@@ -77,7 +77,7 @@ ClipboardChunk *ClipboardChunk::end(ClipboardID id, uint32_t sequence)
 
 TransferState ClipboardChunk::assemble(
     deskflow::IStream *stream, std::string &dataCached, ClipboardID &id, uint32_t &sequence,
-    ClipboardChunkAssemblyState &state, size_t maxDataSize
+    ClipboardChunkAssemblyState &state, size_t maxDataSize, std::optional<size_t> maxPasteSize
 )
 {
   using enum TransferState;
@@ -87,7 +87,6 @@ TransferState ClipboardChunk::assemble(
     state = {};
     clearCachedData(dataCached);
   };
-  auto isOversize = [&]() { return state.expectedSize > maxDataSize; };
 
   if (!ProtocolUtil::readf(stream, kMsgDClipboard + 4, &id, &sequence, &mark, &data)) {
     reset();
@@ -99,6 +98,7 @@ TransferState ClipboardChunk::assemble(
     reset();
     return Error;
   }
+  const auto limit = id == kClipboardPaste ? maxPasteSize.value_or(maxDataSize) : maxDataSize;
 
   if (mark == ChunkType::DataStart) {
     bool ok = false;
@@ -112,11 +112,12 @@ TransferState ClipboardChunk::assemble(
     clearCachedData(dataCached);
     state.expectedSize = static_cast<size_t>(expected);
     state.active = true;
+    state.discarding = state.expectedSize > limit;
     state.id = id;
     state.sequence = sequence;
 
-    if (isOversize()) {
-      LOG_WARN("not receiving clipboard data, exceeds limit, size: %zu, limit: %zu", state.expectedSize, maxDataSize);
+    if (state.discarding) {
+      LOG_WARN("not receiving clipboard data, exceeds limit, size: %zu, limit: %zu", state.expectedSize, limit);
       return Oversize;
     }
 
@@ -130,7 +131,9 @@ TransferState ClipboardChunk::assemble(
     }
 
     // sender keeps streaming after an oversize start; drop silently, already logged at start
-    if (isOversize()) {
+    if (state.discarding || state.expectedSize > limit) {
+      state.discarding = true;
+      clearCachedData(dataCached);
       return Oversize;
     }
 
@@ -153,7 +156,7 @@ TransferState ClipboardChunk::assemble(
     }
 
     // end of an oversize transfer: nothing was cached, so skip the size check; already logged at start
-    if (isOversize()) {
+    if (state.discarding || state.expectedSize > limit) {
       reset();
       return Oversize;
     }

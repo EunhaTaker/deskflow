@@ -38,6 +38,8 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   Clipboard.h
   ClipboardChunk.cpp
   ClipboardChunk.h
+  ClipboardMedia.cpp
+  ClipboardMedia.h
   ClipboardPaste.cpp
   ClipboardPaste.h
   Computer.cpp
@@ -97,6 +99,7 @@ target_link_libraries(${lib_name}
     Qt6::Network
   PRIVATE
     platform
+    net
 )
 
 if(UNIX AND NOT APPLE)

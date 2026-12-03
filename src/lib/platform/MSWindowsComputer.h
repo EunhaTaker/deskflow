@@ -310,7 +310,8 @@ private:
   // The same window owns the shared clipboard and receives its change notifications.
   HWND m_window = nullptr;
   bool m_clipboardSharingEnabled = true;
-  qsizetype m_clipboardLimitBytes = 3 * 1024 * 1024;
+  static constexpr qsizetype kDefaultClipboardFileLimit = 3 * 1024 * 1024;
+  qsizetype m_clipboardFileLimit = kDefaultClipboardFileLimit;
   std::shared_ptr<ClipboardPasteEndpoint> m_clipboardPasteEndpoint;
   bool m_hasClipboardOffer = false;
   static constexpr UINT kClipboardReadMessage = WM_APP + 0x0020;

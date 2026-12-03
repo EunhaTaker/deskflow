@@ -8,15 +8,22 @@
 
 #include "base/IEventQueue.h"
 #include "common/ClipboardFiles.h"
+#include "common/Settings.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardMedia.h"
 
 #include <QRandomGenerator>
 #include <QtEndian>
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <utility>
 
 namespace {
 using Format = IClipboard::Format;
+constexpr size_t clipboardHeaderSize = sizeof(uint32_t);
+constexpr size_t formatHeaderSize = 2 * sizeof(uint32_t);
+constexpr size_t offerSize = 8;
 
 constexpr uint16_t bit(Format format)
 {
@@ -25,13 +32,121 @@ constexpr uint16_t bit(Format format)
 
 std::string encode(ClipboardOffer offer)
 {
-  std::string data(8, '\0');
+  std::string data(offerSize, '\0');
   qToBigEndian(offer.token, data.data());
   qToBigEndian(offer.formats, data.data() + 4);
   qToBigEndian(offer.fileCount, data.data() + 6);
   return data;
 }
+
+uint32_t randomId()
+{
+  uint32_t id;
+  do {
+    id = QRandomGenerator::system()->generate();
+  } while (id == 0);
+  return id;
+}
 } // namespace
+
+ClipboardLimits ClipboardLimits::fromOptions(const OptionsList &options)
+{
+  ClipboardLimits limits;
+  std::optional<size_t> imageBytes, fileBytes;
+  for (size_t i = 0; i + 1 < options.size(); i += 2) {
+    const auto value = static_cast<OptionValue>(options[i + 1]);
+    const auto bytes = static_cast<uint64_t>(std::max(0, value)) * 1024;
+    constexpr auto maxClipboardBytes = std::numeric_limits<uint32_t>::max() - formatHeaderSize - offerSize;
+    const auto boundedBytes = static_cast<size_t>(std::min<uint64_t>(bytes, maxClipboardBytes));
+    switch (options[i]) {
+    case kOptionClipboardSharingSize:
+      limits.textBytes = boundedBytes;
+      break;
+    case kOptionClipboardImageSize:
+      imageBytes = boundedBytes;
+      break;
+    case kOptionClipboardFileSize:
+      fileBytes = boundedBytes;
+      break;
+    }
+  }
+  constexpr size_t maxImageBytes = Settings::Server::MaxClipboardImageSizeMiB * 1024 * 1024;
+  constexpr size_t maxFileBytes = Settings::Server::MaxClipboardFileSizeMiB * 1024 * 1024;
+  limits.imageBytes = std::min(imageBytes.value_or(limits.textBytes), maxImageBytes);
+  limits.fileBytes = std::min(fileBytes.value_or(limits.textBytes), maxFileBytes);
+  if (!imageBytes && !fileBytes) {
+    limits.legacyPasteLimit = limits.textBytes;
+  }
+  return limits;
+}
+
+size_t ClipboardLimits::clipboardWireLimit() const
+{
+  return std::max(textBytes, clipboardHeaderSize) + formatHeaderSize + offerSize;
+}
+
+size_t ClipboardLimits::pasteWireLimit() const
+{
+  const auto combined = imageBytes + fileBytes;
+  return std::min(combined, legacyPasteLimit.value_or(combined));
+}
+
+void ClipboardLimits::trimText(Clipboard &clipboard) const
+{
+  auto size = clipboardHeaderSize;
+  for (const auto format : {Format::Text, Format::HTML}) {
+    if (const auto bytes = clipboard.formatSize(format)) {
+      size += formatHeaderSize + bytes;
+    }
+  }
+  if (size > textBytes) {
+    clipboard.take(Format::Text);
+    clipboard.take(Format::HTML);
+  }
+}
+
+bool ClipboardLimits::acceptsPaste(std::string_view data) const
+{
+  if (data.empty()) {
+    return true;
+  }
+  if (data.size() < clipboardHeaderSize || data.size() > pasteWireLimit()) {
+    return false;
+  }
+  const auto count = qFromBigEndian<uint32_t>(data.data());
+  data.remove_prefix(clipboardHeaderSize);
+  if (count == 0 || count > static_cast<uint32_t>(Format::Files) - static_cast<uint32_t>(Format::Bitmap) + 1) {
+    return false;
+  }
+  size_t imageSize = 0;
+  uint16_t seen = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (data.size() < formatHeaderSize) {
+      return false;
+    }
+    const auto format = qFromBigEndian<uint32_t>(data.data());
+    const auto size = qFromBigEndian<uint32_t>(data.data() + sizeof(uint32_t));
+    data.remove_prefix(formatHeaderSize);
+    if (format < static_cast<uint32_t>(Format::Bitmap) || format > static_cast<uint32_t>(Format::Files) || size == 0 ||
+        size > data.size()) {
+      return false;
+    }
+    const auto mask = bit(static_cast<Format>(format));
+    if (seen & mask) {
+      return false;
+    }
+    seen |= mask;
+    if (format == static_cast<uint32_t>(Format::Files)) {
+      if (clipboardHeaderSize + formatHeaderSize + size > fileBytes) {
+        return false;
+      }
+    } else {
+      imageSize += formatHeaderSize + size;
+    }
+    data.remove_prefix(size);
+  }
+  return data.empty() && (imageSize == 0 || clipboardHeaderSize + imageSize <= imageBytes);
+}
 
 bool ClipboardOffer::has(Format format) const
 {
@@ -45,7 +160,7 @@ ClipboardOffer ClipboardOffer::read(const IClipboard *clipboard)
   }
   const auto data = clipboard->get(Format::Offer);
   clipboard->close();
-  if (data.size() != 8) {
+  if (data.size() != offerSize) {
     return {};
   }
   ClipboardOffer offer{
@@ -60,48 +175,53 @@ ClipboardOffer ClipboardOffer::read(const IClipboard *clipboard)
   return offer;
 }
 
-void ClipboardPasteStore::offer(Clipboard &clipboard, ClipboardID id, size_t limit)
+void ClipboardPasteStore::offer(Clipboard &clipboard, ClipboardID id, const ClipboardLimits &limits, bool mediaEnabled)
 {
+  limits.trimText(clipboard);
   Clipboard content;
   content.open(0);
-  for (int f = static_cast<int>(Format::Bitmap); f <= static_cast<int>(Format::Files); ++f) {
+  for (int f = static_cast<int>(Format::Bitmap); f <= static_cast<int>(Format::SVG); ++f) {
     auto format = static_cast<Format>(f);
     auto bytes = clipboard.take(format);
-    if (!bytes.empty() && id == kClipboardClipboard) {
+    if (!bytes.empty() && id == kClipboardClipboard && mediaEnabled) {
       content.add(format, bytes);
     }
   }
   content.close();
+  clipboard.take(Format::Files);
+  clipboard.take(Format::Offer);
   if (id != kClipboardClipboard) {
     return;
   }
-  auto data = content.marshallForTransfer(limit);
-  if (data.size() > limit) {
-    clear();
-    return;
-  }
 
+  const bool imagesFit = content.marshallForTransfer(limits.imageBytes).size() <= limits.imageBytes;
   ClipboardOffer offer;
   content.open(0);
-  for (int f = static_cast<int>(Format::Bitmap); f <= static_cast<int>(Format::Files); ++f) {
+  if (!imagesFit) {
+    content.empty();
+  }
+  for (int f = static_cast<int>(Format::Bitmap); f <= static_cast<int>(Format::SVG); ++f) {
     const auto format = static_cast<Format>(f);
     if (content.has(format)) {
       offer.formats |= bit(format);
     }
   }
-  if (offer.has(Format::Files)) {
-    offer.fileCount = static_cast<uint16_t>(ClipboardFiles::count(content.get(Format::Files)));
-  }
   content.close();
-  if (offer.formats == 0 || (offer.has(Format::Files) && offer.fileCount == 0)) {
+  auto paths = clipboard.localFilePaths();
+  if (mediaEnabled && limits.fileBytes != 0 && !paths.empty() && paths.size() <= ClipboardFiles::maxFileCount) {
+    offer.fileCount = static_cast<uint16_t>(paths.size());
+    offer.formats |= bit(Format::Files);
+  } else {
+    paths.clear();
+  }
+  if (offer.formats == 0) {
     clear();
     return;
   }
-  if (m_token == 0 || m_content != data) {
-    do {
-      m_token = QRandomGenerator::global()->generate();
-    } while (m_token == 0);
-    m_content = std::move(data);
+  auto images = (offer.formats & ~bit(Format::Files)) != 0 ? content.marshall() : std::string{};
+  if (!m_content || m_content->images != images || m_content->paths != paths) {
+    m_token = randomId();
+    m_content = std::make_shared<ClipboardMediaSource>(ClipboardMediaSource{std::move(images), std::move(paths)});
   }
   offer.token = m_token;
   clipboard.open(clipboard.getTime());
@@ -109,18 +229,18 @@ void ClipboardPasteStore::offer(Clipboard &clipboard, ClipboardID id, size_t lim
   clipboard.close();
 }
 
-std::string ClipboardPasteStore::get(uint32_t token) const
+std::shared_ptr<const ClipboardMediaSource> ClipboardPasteStore::get(uint32_t token) const
 {
-  return token == m_token ? m_content : std::string{};
+  return token == m_token ? m_content : nullptr;
 }
 
 void ClipboardPasteStore::clear()
 {
   m_token = 0;
-  m_content.clear();
+  m_content.reset();
 }
 
-ClipboardPasteRequest::ClipboardPasteRequest(uint32_t token) : m_token(token)
+ClipboardPasteRequest::ClipboardPasteRequest(uint32_t token) : m_token(token), m_id(randomId())
 {
 }
 
@@ -129,13 +249,18 @@ uint32_t ClipboardPasteRequest::token() const
   return m_token;
 }
 
+uint32_t ClipboardPasteRequest::id() const
+{
+  return m_id;
+}
+
 bool ClipboardPasteRequest::expired() const
 {
   const std::scoped_lock lock(m_mutex);
   return m_done;
 }
 
-void ClipboardPasteRequest::complete(std::string data)
+void ClipboardPasteRequest::complete(std::shared_ptr<const ClipboardMediaContents> data)
 {
   const std::scoped_lock lock(m_mutex);
   if (!m_done) {
@@ -145,10 +270,10 @@ void ClipboardPasteRequest::complete(std::string data)
   }
 }
 
-std::string ClipboardPasteRequest::wait()
+std::shared_ptr<const ClipboardMediaContents> ClipboardPasteRequest::wait()
 {
   std::unique_lock lock(m_mutex);
-  m_ready.wait_for(lock, std::chrono::seconds(15), [this] { return m_done; });
+  m_ready.wait_for(lock, std::chrono::seconds(120), [this] { return m_done; });
   m_done = true;
   return std::move(m_data);
 }
@@ -170,13 +295,16 @@ void ClipboardPasteEndpoint::close()
   }
 }
 
-std::string ClipboardPasteEndpoint::fetch(uint32_t token)
+std::shared_ptr<const ClipboardMediaContents> ClipboardPasteEndpoint::fetch(uint32_t token)
 {
   auto request = std::make_shared<ClipboardPasteRequest>(token);
   {
     const std::scoped_lock lock(m_mutex);
     if (m_events == nullptr) {
       return {};
+    }
+    if (auto previous = m_pending.lock()) {
+      previous->complete({});
     }
     m_pending = request;
     m_events->addEvent(Event(EventTypes::ClipboardPasteRequested, m_target, new ClipboardPasteEvent(request)));

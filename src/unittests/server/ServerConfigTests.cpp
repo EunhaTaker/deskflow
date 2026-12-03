@@ -7,7 +7,12 @@
 
 #include "ServerConfigTests.h"
 
+#include "common/Settings.h"
 #include "server/Config.h"
+
+#include <QScopeGuard>
+#include <QTemporaryFile>
+#include <sstream>
 
 class OnlySystemFilter : public InputFilter::Condition
 {
@@ -159,6 +164,35 @@ void ServerConfigTests::equalityCheck_diff_neighbours3()
   QVERIFY(b.addComputer("computerC"));
   QVERIFY(b.connect("computerA", Direction::Bottom, 0.0f, 0.5f, "computerC", 0.5f, 1.0f));
   QVERIFY(a != b);
+}
+
+void ServerConfigTests::readsClipboardLimitsWithoutOptionsSection()
+{
+  QTemporaryFile settings;
+  QVERIFY(settings.open());
+  const auto settingsPath = settings.fileName();
+  settings.close();
+  const auto originalSettingsPath = Settings::settingsFile();
+  const auto restoreSettings = qScopeGuard([&] { Settings::setSettingsFile(originalSettingsPath); });
+  Settings::setSettingsFile(settingsPath);
+  Settings::setValue(Settings::Server::EnableClipboard, true);
+  Settings::setValue(Settings::Server::ClipboardSize, 7);
+  Settings::setValue(Settings::Server::ClipboardImageSize, 0);
+  Settings::setValue(Settings::Server::ClipboardFileSize, 512);
+
+  Config config(nullptr);
+  std::istringstream layout("section: links\nend\n");
+  layout >> config;
+
+  const auto *options = config.getOptions("");
+  QVERIFY(options->contains(kOptionClipboardSharing));
+  QVERIFY(options->contains(kOptionClipboardSharingSize));
+  QVERIFY(options->contains(kOptionClipboardImageSize));
+  QVERIFY(options->contains(kOptionClipboardFileSize));
+  QCOMPARE(options->at(kOptionClipboardSharing), 1);
+  QCOMPARE(options->at(kOptionClipboardSharingSize), 7 * 1024);
+  QCOMPARE(options->at(kOptionClipboardImageSize), 0);
+  QCOMPARE(options->at(kOptionClipboardFileSize), 512 * 1024);
 }
 
 QTEST_MAIN(ServerConfigTests)

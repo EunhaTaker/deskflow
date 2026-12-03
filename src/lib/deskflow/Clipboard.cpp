@@ -34,6 +34,7 @@ bool Clipboard::empty()
     m_data[index] = "";
     m_added[index] = false;
   }
+  m_localFilePaths.clear();
 
   // save time
   m_timeOwned = m_time;
@@ -110,6 +111,18 @@ std::string Clipboard::get(Format format) const
   return m_data[static_cast<int>(format)];
 }
 
+QList<QString> Clipboard::localFilePaths() const
+{
+  const std::scoped_lock lock(m_mutex);
+  return m_localFilePaths;
+}
+
+void Clipboard::setLocalFilePaths(QList<QString> paths)
+{
+  const std::scoped_lock lock(m_mutex);
+  m_localFilePaths = std::move(paths);
+}
+
 void Clipboard::unmarshall(const std::string &data, Time time)
 {
   IClipboard::unmarshall(this, data, time);
@@ -126,6 +139,12 @@ std::string Clipboard::take(Format format)
   const auto index = static_cast<int>(format);
   m_added[index] = false;
   return std::exchange(m_data[index], {});
+}
+
+size_t Clipboard::formatSize(Format format) const
+{
+  const std::scoped_lock lock(m_mutex);
+  return m_data[static_cast<int>(format)].size();
 }
 
 std::string Clipboard::marshallForTransfer(size_t byteLimit)

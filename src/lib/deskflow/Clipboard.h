@@ -43,6 +43,7 @@ public:
   std::string marshall() const;
   std::string marshallForTransfer(size_t byteLimit);
   std::string take(Format);
+  size_t formatSize(Format) const;
 
   //@}
 
@@ -54,6 +55,8 @@ public:
   Time getTime() const override;
   bool has(Format) const override;
   std::string get(Format) const override;
+  QList<QString> localFilePaths() const override;
+  void setLocalFilePaths(QList<QString> paths) override;
 
 private:
   mutable bool m_open = false;
@@ -63,4 +66,5 @@ private:
   Time m_timeOwned;
   bool m_added[static_cast<int>(Format::TotalFormats)] = {false, false, false};
   std::string m_data[static_cast<int>(Format::TotalFormats)] = {"", "", ""};
+  QList<QString> m_localFilePaths;
 };

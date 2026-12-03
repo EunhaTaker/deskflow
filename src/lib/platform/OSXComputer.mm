@@ -20,8 +20,8 @@
 #include "common/Settings.h"
 #include "deskflow/ClientApp.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardMedia.h"
 #include "deskflow/ClipboardPaste.h"
-#include "common/ClipboardFiles.h"
 #include "deskflow/DisplayInvalidException.h"
 #include "deskflow/KeyMap.h"
 #include "mt/CondVar.h"
@@ -39,11 +39,10 @@
 #include <AppKit/NSEvent.h>
 #include <AppKit/NSPasteboard.h>
 #include <AvailabilityMacros.h>
+#include <IOKit/hidsystem/event_status_driver.h>
 #include <QCoreApplication>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <IOKit/hidsystem/event_status_driver.h>
 #include <dispatch/dispatch.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
@@ -76,8 +75,8 @@ struct MacClipboardOffer
 {
   ClipboardOffer offer;
   std::shared_ptr<ClipboardPasteEndpoint> endpoint;
+  std::shared_ptr<const QTemporaryDir> fileStorage;
   std::unique_ptr<Clipboard> content;
-  std::optional<QList<QString>> paths;
 };
 }
 
@@ -92,12 +91,16 @@ struct MacClipboardOffer
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type
 {
   if (!m_offer->content) {
-    auto bytes = m_offer->endpoint->fetch(m_offer->offer.token);
-    if (bytes.empty()) {
+    const auto media = m_offer->endpoint->fetch(m_offer->offer.token);
+    if (!media) {
       return;
     }
     m_offer->content = std::make_unique<Clipboard>();
-    m_offer->content->unmarshall(bytes, 0);
+    if (!media->images.empty()) {
+      m_offer->content->unmarshall(media->images, 0);
+    }
+    m_offer->content->setLocalFilePaths(media->paths);
+    m_offer->fileStorage = media->directory;
   }
   auto &content = *m_offer->content;
   for (int f = static_cast<int>(ClipboardFormat::Bitmap); f <= static_cast<int>(ClipboardFormat::Files); ++f) {
@@ -105,22 +108,24 @@ struct MacClipboardOffer
     if (![type isEqualToString:pasteboardType(format)] || !m_offer->offer.has(format)) {
       continue;
     }
-    content.open(0);
-    auto data = content.get(format);
-    content.close();
+    std::string data;
     if (format == ClipboardFormat::Files) {
-      if (!m_offer->paths) {
-        m_offer->paths = ClipboardFiles::materialize(data);
-      }
-      if (m_index >= m_offer->paths->size()) {
+      const auto paths = content.localFilePaths();
+      if (m_index >= paths.size()) {
         return;
       }
-      data = OSXClipboard::encodeFileUrl(m_offer->paths->at(m_index)).toStdString();
-    } else if (format == ClipboardFormat::Bitmap) {
-      data = OSXClipboardBMPConverter().fromIClipboard(data);
+      data = OSXClipboard::encodeFileUrl(paths.at(m_index)).toStdString();
+    } else {
+      content.open(0);
+      data = content.get(format);
+      content.close();
+      if (format == ClipboardFormat::Bitmap) {
+        data = OSXClipboardBMPConverter().fromIClipboard(data);
+      }
     }
-    if (!data.empty()) {
-      [item setData:[NSData dataWithBytes:data.data() length:data.size()] forType:type];
+    if (!data.empty() && [item setData:[NSData dataWithBytes:data.data() length:data.size()] forType:type] &&
+        format == ClipboardFormat::Files) {
+      retainClipboardFiles(m_offer->fileStorage);
     }
     return;
   }
@@ -380,15 +385,18 @@ bool OSXComputer::getClipboard(ClipboardID id, IClipboard *dst) const
     return false;
   }
   const bool shareFiles = id == kClipboardClipboard && m_clipboardSharingEnabled && m_clipboardFileLimit > 0;
-  if (shareFiles && (!prepareClipboardFiles() || (m_clipboardFiles.empty() && m_pasteboard.hasFileUrls()))) {
+  if (shareFiles && !snapshotClipboardFilePaths()) {
     return false;
   }
   if (!Clipboard::copy(dst, &m_pasteboard)) {
     return false;
   }
-  if (shareFiles && !m_clipboardFiles.empty() && dst->open(dst->getTime())) {
-    dst->add(IClipboard::Format::Files, m_clipboardFiles);
-    dst->close();
+  if (shareFiles) {
+    const ClipboardFilesRevision revision{[NSPasteboard generalPasteboard].changeCount, m_clipboardFileLimit};
+    if (m_clipboardFilesRevision != revision) {
+      return false;
+    }
+    dst->setLocalFilePaths(m_clipboardFilePaths);
   }
   return true;
 }
@@ -403,7 +411,7 @@ bool OSXComputer::hasPendingClipboardRead() const
          m_pasteboard.hasFileUrls();
 }
 
-bool OSXComputer::prepareClipboardFiles() const
+bool OSXComputer::snapshotClipboardFilePaths() const
 {
   if (!m_clipboardSharingEnabled || m_clipboardFileLimit <= 0) {
     return true;
@@ -413,73 +421,14 @@ bool OSXComputer::prepareClipboardFiles() const
   if (m_clipboardFilesRevision == revision) {
     return true;
   }
-  if (m_clipboardFilesRead.valid() &&
-      m_clipboardFilesRead.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-    auto data = m_clipboardFilesRead.get();
-    if (m_clipboardFilesReadRevision == revision) {
-      m_clipboardFiles = std::move(data);
-      m_clipboardFilesRevision = revision;
-      return true;
-    }
-  }
-
-  if (m_clipboardFilesRead.valid() && m_clipboardFilesReadRevision == revision) {
-    scheduleClipboardFilesCheck();
-    return false;
-  }
-
   OSXClipboard currentPasteboard;
   auto paths = currentPasteboard.filePaths();
-  if (paths.isEmpty()) {
-    m_clipboardFiles.clear();
-    m_clipboardFilesRevision = revision;
-    return true;
+  if (revision.first != [NSPasteboard generalPasteboard].changeCount) {
+    return false;
   }
-
-  if (!m_clipboardFilesRead.valid()) {
-    try {
-      m_clipboardFilesRead = std::async(std::launch::async, [paths = std::move(paths), limit = m_clipboardFileLimit] {
-        try {
-          return ClipboardFiles::pack(paths, limit);
-        } catch (const std::exception &e) {
-          LOG_WARN("failed to read clipboard files: %s", e.what());
-          return std::string{};
-        }
-      });
-      m_clipboardFilesReadRevision = revision;
-    } catch (const std::exception &e) {
-      LOG_WARN("failed to start clipboard file reader: %s", e.what());
-      m_clipboardFiles.clear();
-      m_clipboardFilesRevision = revision;
-      return true;
-    }
-  }
-  scheduleClipboardFilesCheck();
-  return false;
-}
-
-void OSXComputer::scheduleClipboardFilesCheck() const
-{
-  if (m_clipboardFilesTimer != nullptr) {
-    return;
-  }
-  m_clipboardFilesTimer = m_events->newOneShotTimer(0.05, nullptr);
-  m_events->addHandler(EventTypes::Timer, m_clipboardFilesTimer, [this](const auto &) {
-    cancelClipboardFilesCheck();
-    const auto cachedRevision = m_clipboardFilesRevision;
-    if (prepareClipboardFiles() && cachedRevision != m_clipboardFilesRevision && !m_clipboardFiles.empty()) {
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    }
-  });
-}
-
-void OSXComputer::cancelClipboardFilesCheck() const
-{
-  if (m_clipboardFilesTimer != nullptr) {
-    m_events->removeHandler(EventTypes::Timer, m_clipboardFilesTimer);
-    m_events->deleteTimer(m_clipboardFilesTimer);
-    m_clipboardFilesTimer = nullptr;
-  }
+  m_clipboardFilePaths = std::move(paths);
+  m_clipboardFilesRevision = revision;
+  return true;
 }
 
 void OSXComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1025,7 +974,6 @@ void OSXComputer::disable()
   }
   // FIXME -- allow system to enter power saving mode
 
-  cancelClipboardFilesCheck();
   if (m_clipboardTimer != nullptr) {
     m_events->removeHandler(EventTypes::Timer, m_clipboardTimer);
     m_events->deleteTimer(m_clipboardTimer);
@@ -1110,7 +1058,7 @@ bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
   if (!Clipboard::copy(&m_pasteboard, src)) {
     return false;
   }
-  m_clipboardFiles.clear();
+  m_clipboardFilePaths.clear();
   m_clipboardFilesRevision = ClipboardFilesRevision{
       [NSPasteboard generalPasteboard].changeCount, m_clipboardFileLimit
   };
@@ -1127,14 +1075,19 @@ void OSXComputer::checkClipboards()
   if (changed) {
     m_hasClipboardOffer = false;
   }
-  const bool needsInitialFileSnapshot = m_clipboardSharingEnabled && m_clipboardFileLimit > 0 &&
-                                        !m_clipboardFilesRevision;
-  if (!changed && !needsInitialFileSnapshot) {
+  const ClipboardFilesRevision revision{[NSPasteboard generalPasteboard].changeCount, m_clipboardFileLimit};
+  const bool needsFileSnapshot =
+      m_clipboardSharingEnabled && m_clipboardFileLimit > 0 && m_clipboardFilesRevision != revision;
+  if (!changed && !needsFileSnapshot) {
     return;
   }
 
   const bool hasFileUrls = m_pasteboard.hasFileUrls();
-  if (prepareClipboardFiles() && (hasFileUrls ? !m_clipboardFiles.empty() : changed)) {
+  if (changed || needsFileSnapshot) {
+    // A fresh local snapshot may be needed after changing limits.
+    if (!snapshotClipboardFilePaths()) {
+      return;
+    }
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
   }
   // Finder exposes its files on the general pasteboard.
@@ -1169,20 +1122,27 @@ void OSXComputer::screensaver(bool activate)
 
 void OSXComputer::resetOptions()
 {
-  m_clipboardSharingEnabled = true;
-  m_clipboardFileLimit = 0;
+  if (!m_clipboardSharingEnabled || m_clipboardFileLimit != 0) {
+    m_clipboardSharingEnabled = true;
+    m_clipboardFileLimit = 0;
+    m_clipboardFilesRevision.reset();
+    m_clipboardFilePaths.clear();
+  }
 }
 
 void OSXComputer::setOptions(const OptionsList &options)
 {
-  constexpr qsizetype clipboardEnvelopeSize = 13;
+  const bool wasEnabled = m_clipboardSharingEnabled;
   for (std::size_t index = 0; index + 1 < options.size(); index += 2) {
-    const auto value = static_cast<OptionValue>(options[index + 1]);
     if (options[index] == kOptionClipboardSharing) {
-      m_clipboardSharingEnabled = value != 0;
-    } else if (options[index] == kOptionClipboardSharingSize) {
-      m_clipboardFileLimit = value > 0 ? static_cast<qsizetype>(value) * 1024 - clipboardEnvelopeSize : 0;
+      m_clipboardSharingEnabled = options[index + 1] != 0;
     }
+  }
+  const auto limit = static_cast<qsizetype>(ClipboardLimits::fromOptions(options).fileBytes);
+  if (wasEnabled != m_clipboardSharingEnabled || limit != m_clipboardFileLimit) {
+    m_clipboardFileLimit = limit;
+    m_clipboardFilesRevision.reset();
+    m_clipboardFilePaths.clear();
   }
 }
 

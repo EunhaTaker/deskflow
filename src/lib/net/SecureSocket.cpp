@@ -510,6 +510,21 @@ int SecureSocket::secureConnect(int socket)
   return 1;
 }
 
+QByteArray SecureSocket::peerCertificateSha256()
+{
+  const std::scoped_lock lock(ssl_mutex_);
+  if (!m_secureReady || !m_ssl || !m_ssl->m_ssl) {
+    return {};
+  }
+  auto *cert = SSL_get_peer_certificate(m_ssl->m_ssl);
+  if (!cert) {
+    return {};
+  }
+  const auto digest = deskflow::sslCertFingerprint(cert, QCryptographicHash::Sha256);
+  X509_free(cert);
+  return digest.data;
+}
+
 bool SecureSocket::showCertificate() const
 {
   X509 *cert;

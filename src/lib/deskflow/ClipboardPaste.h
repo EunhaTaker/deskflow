@@ -9,14 +9,33 @@
 #include "base/Event.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/IClipboard.h"
+#include "deskflow/OptionTypes.h"
 
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 
 class Clipboard;
 class IEventQueue;
+struct ClipboardMediaSource;
+struct ClipboardMediaContents;
+
+struct ClipboardLimits
+{
+  size_t textBytes = 3 * 1024 * 1024;
+  size_t imageBytes = textBytes;
+  size_t fileBytes = textBytes;
+  std::optional<size_t> legacyPasteLimit;
+
+  static ClipboardLimits fromOptions(const OptionsList &options);
+  size_t clipboardWireLimit() const;
+  size_t pasteWireLimit() const;
+  void trimText(Clipboard &) const;
+  bool acceptsPaste(std::string_view data) const;
+};
 
 struct ClipboardOffer
 {
@@ -32,13 +51,13 @@ struct ClipboardOffer
 class ClipboardPasteStore
 {
 public:
-  void offer(Clipboard &, ClipboardID, size_t limit);
-  std::string get(uint32_t token) const;
+  void offer(Clipboard &, ClipboardID, const ClipboardLimits &, bool mediaEnabled = true);
+  std::shared_ptr<const ClipboardMediaSource> get(uint32_t token) const;
   void clear();
 
 private:
   uint32_t m_token = 0;
-  std::string m_content;
+  std::shared_ptr<const ClipboardMediaSource> m_content;
 };
 
 class ClipboardPasteRequest
@@ -46,16 +65,18 @@ class ClipboardPasteRequest
 public:
   explicit ClipboardPasteRequest(uint32_t token);
   uint32_t token() const;
+  uint32_t id() const;
   bool expired() const;
-  void complete(std::string data);
-  std::string wait();
+  void complete(std::shared_ptr<const ClipboardMediaContents> data);
+  std::shared_ptr<const ClipboardMediaContents> wait();
 
 private:
   uint32_t m_token;
+  uint32_t m_id;
   mutable std::mutex m_mutex;
   std::condition_variable m_ready;
   bool m_done = false;
-  std::string m_data;
+  std::shared_ptr<const ClipboardMediaContents> m_data;
 };
 
 struct ClipboardPasteEvent : EventData
@@ -71,7 +92,7 @@ public:
   ClipboardPasteEndpoint(IEventQueue *events, void *target);
   void close();
   bool active();
-  std::string fetch(uint32_t token);
+  std::shared_ptr<const ClipboardMediaContents> fetch(uint32_t token);
 
 private:
   std::mutex m_mutex;

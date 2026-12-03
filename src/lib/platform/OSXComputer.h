@@ -20,7 +20,6 @@
 #include <mach/mach_port.h>
 
 #include <bitset>
-#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -117,9 +116,7 @@ private:
   // convenience function to send events
   void sendEvent(EventTypes type, void * = nullptr) const;
   void sendClipboardEvent(EventTypes type, ClipboardID id) const;
-  bool prepareClipboardFiles() const;
-  void scheduleClipboardFilesCheck() const;
-  void cancelClipboardFilesCheck() const;
+  bool snapshotClipboardFilePaths() const;
 
   // message handlers
   bool onMouseMove(CGEventRef event);
@@ -272,10 +269,7 @@ private:
   bool m_clipboardSharingEnabled = true;
   qsizetype m_clipboardFileLimit = 0;
   mutable std::optional<ClipboardFilesRevision> m_clipboardFilesRevision;
-  mutable ClipboardFilesRevision m_clipboardFilesReadRevision;
-  mutable std::future<std::string> m_clipboardFilesRead;
-  mutable std::string m_clipboardFiles;
-  mutable EventQueueTimer *m_clipboardFilesTimer = nullptr;
+  mutable QList<QString> m_clipboardFilePaths;
   uint32_t m_sequenceNumber;
 
   // screen saver stuff

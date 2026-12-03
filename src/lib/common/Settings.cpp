@@ -131,6 +131,13 @@ void Settings::upgradeSettings()
     }
   }
 
+  // A zero limit previously disabled all clipboard sharing.
+  if (m_settings->value(Server::ClipboardSize, 3).toUInt() == 0 && !m_settings->contains(Server::ClipboardImageSize) &&
+      !m_settings->contains(Server::ClipboardFileSize)) {
+    m_settings->setValue(Server::ClipboardImageSize, 0);
+    m_settings->setValue(Server::ClipboardFileSize, 0);
+  }
+
   // move to computers
 
   m_settings->beginGroup("internalConfig");
@@ -384,8 +391,11 @@ QVariant Settings::defaultValue(const QString &key)
   if (key == Server::SwitchDelay || key == Server::SwitchDoubleTap)
     return 250;
 
-  if (key == Server::ClipboardSize)
+  if (key == Server::ClipboardSize || key == Server::ClipboardImageSize)
     return 3; // 3 MiB
+
+  if (key == Server::ClipboardFileSize)
+    return 64; // 64 MiB
 
   return QVariant();
 }

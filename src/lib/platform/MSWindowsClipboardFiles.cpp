@@ -13,29 +13,17 @@
 #include <cstring>
 #include <shellapi.h>
 
-MSWindowsClipboardFiles::MSWindowsClipboardFiles(qsizetype byteLimit) : m_byteLimit(byteLimit)
+HANDLE MSWindowsClipboardFiles::handleFromPaths(const QList<QString> &paths)
 {
-}
-
-IClipboard::Format MSWindowsClipboardFiles::getFormat() const
-{
-  return IClipboard::Format::Files;
-}
-
-UINT MSWindowsClipboardFiles::getWin32Format() const
-{
-  return CF_HDROP;
-}
-
-HANDLE MSWindowsClipboardFiles::fromIClipboard(const std::string &data) const
-{
-  const auto paths = ClipboardFiles::materialize(data);
-  if (paths.isEmpty()) {
+  if (paths.isEmpty() || paths.size() > ClipboardFiles::maxFileCount) {
     return nullptr;
   }
 
   std::wstring names;
   for (const auto &path : paths) {
+    if (path.isEmpty() || path.size() > 32767 || path.contains(QChar(u'\0')) || !QDir::isAbsolutePath(path)) {
+      return nullptr;
+    }
     names += QDir::toNativeSeparators(path).toStdWString();
     names.push_back(L'\0');
   }
@@ -55,14 +43,6 @@ HANDLE MSWindowsClipboardFiles::fromIClipboard(const std::string &data) const
   std::memcpy(header + 1, names.c_str(), bytes);
   GlobalUnlock(dropFiles);
   return dropFiles;
-}
-
-std::string MSWindowsClipboardFiles::toIClipboard(HANDLE data) const
-{
-  if (m_byteLimit <= 0) {
-    return {};
-  }
-  return ClipboardFiles::pack(pathsFromHandle(data), m_byteLimit);
 }
 
 QList<QString> MSWindowsClipboardFiles::pathsFromHandle(HANDLE data)

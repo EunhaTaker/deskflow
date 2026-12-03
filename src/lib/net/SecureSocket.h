@@ -10,6 +10,7 @@
 #include "net/SecurityLevel.h"
 #include "net/TCPSocket.h"
 
+#include <QByteArray>
 #include <memory>
 #include <mutex>
 
@@ -67,6 +68,7 @@ public:
   JobResult doWrite() override;
   void initSsl(bool server);
   bool loadCertificate(const QString &filename);
+  QByteArray peerCertificateSha256();
 
 private:
   // SSL

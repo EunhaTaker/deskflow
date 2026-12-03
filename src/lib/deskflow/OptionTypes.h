@@ -57,6 +57,8 @@ static const OptionID kOptionDefaultLockToComputerState = OPTION_CODE("LTSS");
 static const OptionID kOptionDisableLockToComputer = OPTION_CODE("DLTS");
 static const OptionID kOptionClipboardSharing = OPTION_CODE("CLPS");
 static const OptionID kOptionClipboardSharingSize = OPTION_CODE("CLSZ");
+static const OptionID kOptionClipboardImageSize = OPTION_CODE("CLIM");
+static const OptionID kOptionClipboardFileSize = OPTION_CODE("CLFL");
 //@}
 
 //! @name Computer switch corner masks

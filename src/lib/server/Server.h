@@ -16,9 +16,13 @@
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
+#include "net/ClipboardMediaTransport.h"
 #include "server/Config.h"
 
+#include <atomic>
+#include <chrono>
 #include <climits>
+#include <future>
 #include <map>
 #include <set>
 #include <vector>
@@ -199,9 +203,8 @@ public:
   */
   void getClients(std::vector<std::string> &list) const;
   void sendConnectedClientsIpc() const;
-  size_t getMaximumClipboardSizeBytes() const;
-  void requestClipboardPaste(BaseClientProxy *requester, uint32_t token);
-  void receiveClipboardPaste(BaseClientProxy *source, uint32_t token, std::string data);
+  const ClipboardLimits &clipboardLimits() const;
+  void requestClipboardPaste(BaseClientProxy *requester, uint32_t token, uint32_t requestId);
 
   //@}
 
@@ -329,6 +332,10 @@ private:
 
   // event processing
   void onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum);
+  void checkClipboardMediaTransfers();
+  void stopClipboardMediaTimer();
+  void
+  finishClipboardMedia(BaseClientProxy *requester, uint32_t token, uint32_t requestId, ClipboardMediaPayload payload);
   void onScreensaver(bool activated);
   void onKeyDown(KeyID, KeyModifierMask, KeyButton, const std::string &, const char *computers);
   void onKeyUp(KeyID, KeyModifierMask, KeyButton, const char *computers);
@@ -402,15 +409,28 @@ private:
   deskflow::Computer *m_computer;
 
   IEventQueue *m_events = nullptr;
-  size_t m_maximumClipboardSize = INT_MAX;
+  ClipboardLimits m_clipboardLimits;
   ClipboardPasteStore m_clipboardPaste;
+  std::unique_ptr<ClipboardMediaTransport> m_clipboardMedia;
+  uint16_t m_clipboardMediaPort = 0;
+  EventQueueTimer *m_clipboardMediaTimer = nullptr;
   std::shared_ptr<ClipboardPasteRequest> m_pendingLocalPaste;
   struct ClipboardPasteRoute
   {
     BaseClientProxy *source;
     uint32_t token;
+    uint32_t requestId;
+    QByteArray uploadTicket;
+    std::future<ClipboardMediaPayload> payload;
+    std::chrono::steady_clock::time_point deadline;
   };
   std::map<BaseClientProxy *, ClipboardPasteRoute> m_clipboardPasteRoutes;
+  struct ClipboardMediaDownload
+  {
+    QByteArray ticket;
+    std::shared_ptr<std::atomic_bool> done;
+  };
+  std::map<BaseClientProxy *, ClipboardMediaDownload> m_clipboardMediaDownloads;
   ClientListener *m_clientListener = nullptr;
   Stopwatch m_switchTwoTapTimer;
 

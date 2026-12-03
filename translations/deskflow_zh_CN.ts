@@ -1031,11 +1031,11 @@ Additionally, check you are able to %1 the server config file: %2</source>
     </message>
     <message>
         <source>Limit to:</source>
-        <translation>限制为：</translation>
+        <translation type="vanished">限制为：</translation>
     </message>
     <message>
         <source>MB</source>
-        <translation>MB</translation>
+        <translation type="vanished">MB</translation>
     </message>
     <message>
         <source>&amp;Network</source>
@@ -1101,6 +1101,26 @@ Enabling this setting will disable the server config GUI.</source>
     <message>
         <source>Enable lock to computer at startup</source>
         <translation type="unfinished">启动时启用锁定到计算机</translation>
+    </message>
+    <message>
+        <source>Text and HTML limit</source>
+        <translation>文本和 HTML 上限</translation>
+    </message>
+    <message>
+        <source>Off</source>
+        <translation>关闭</translation>
+    </message>
+    <message>
+        <source> MiB</source>
+        <translation> MiB</translation>
+    </message>
+    <message>
+        <source>Image limit</source>
+        <translation>图片上限</translation>
+    </message>
+    <message>
+        <source>File and folder limit</source>
+        <translation>文件和文件夹上限</translation>
     </message>
 </context>
 <context>

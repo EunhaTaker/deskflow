@@ -104,6 +104,10 @@ public:
   struct Server
   {
     inline static const auto ClipboardSize = QStringLiteral("server/clipboardSize");
+    inline static const auto ClipboardImageSize = QStringLiteral("server/clipboardImageSize");
+    inline static const auto ClipboardFileSize = QStringLiteral("server/clipboardFileSize");
+    static constexpr int MaxClipboardImageSizeMiB = 64;
+    static constexpr int MaxClipboardFileSizeMiB = 2047;
     inline static const auto DefaultLockToComputerState = QStringLiteral("server/defaultLockToComputerState");
     inline static const auto DisableLockToComputer = QStringLiteral("server/disableLockToComputer");
     inline static const auto EnableClipboard = QStringLiteral("server/enableClipboard");
@@ -321,6 +325,8 @@ private:
     , Security::KeySize
     , Security::TlsEnabled
     , Server::ClipboardSize
+    , Server::ClipboardImageSize
+    , Server::ClipboardFileSize
     , Server::DefaultLockToComputerState
     , Server::DisableLockToComputer
     , Server::EnableClipboard

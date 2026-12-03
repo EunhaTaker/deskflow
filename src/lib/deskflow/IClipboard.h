@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <QList>
+#include <QString>
 #include <cstdint>
 #include <string>
 
@@ -126,6 +128,10 @@ public:
   a successful open() and close().
   */
   virtual std::string get(Format) const = 0;
+
+  // File selections are copied between local snapshots and are omitted by marshall().
+  virtual QList<QString> localFilePaths() const { return {}; }
+  virtual void setLocalFilePaths(QList<QString>) {}
 
   //! Marshall clipboard data
   /*!

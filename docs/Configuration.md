@@ -137,10 +137,12 @@ This section contains options used when in server mode it will begin with `[serv
 
 |Option              |    Valid Values   |Description|
 |:-------------------|:-----------------:|:-----------|
-| clipboardSize      | int > 0           | Deskflow will send a maximum of `N` megabytes of clipboard data to another computer when the mouse transitions to that computer. Clients use the server's value for both sending and receiving.|
+| clipboardSize      | Non-negative integer | Maximum size of shared text and HTML in MiB. The default is 3. Set to 0 to disable this category. |
+| clipboardImageSize | Integer from 0 to 64 | Maximum size of images in one clipboard transfer in MiB. The default is 3. Set to 0 to disable this category. |
+| clipboardFileSize  | Integer from 0 to 2047 | Maximum size of the combined file and folder selection, including transfer headers, in MiB. The default is 64. Set to 0 to disable this category. |
 | defaultLockToComputerState| `true` or `false` | When this is true the cursor is locked to the new computer when switching (default: false)|
 | disableLockToComputer| `true` or `false` | If false pressing scroll lock will toggle your cursor to be locked to current computer. (default: false) |
-| enableClipboard    | `true` or `false` | When `true` the clipboard will be shared with all clients If set to ''true'' then clipboard shared and the ''clipboardSharingSize'' setting will be used. If set to false, then clipboard sharing will be disabled and the the ''clipboardSharingSize'' setting will be ignored.|
+| enableClipboard    | `true` or `false` | Enables clipboard sharing with all clients. The server's category limits apply in both directions. |
 | enableHeartbeat    | `true` or `false` | Send a heartbeat to connected clients; this has been replaced by internal keep alive (default: false)|
 | enableSwitchDelay  | `true` or `false` | Switching will be delayed by the set value (default: false)|
 | enableSwitchDoubleTap  | `true` or `false` | Enables the doubletap to switch method (default: false)|

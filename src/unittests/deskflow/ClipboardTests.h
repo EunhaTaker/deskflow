@@ -26,6 +26,7 @@ private Q_SLOTS:
   void equalClipboards();
   void omitsOversizeBitmapWhenEncodedImageFits();
   void keepsMediaAtSourceUntilRequested();
+  void enforcesSeparatePasteLimits();
 
 private:
   const std::string kTestString1 = "deskflow rocks";

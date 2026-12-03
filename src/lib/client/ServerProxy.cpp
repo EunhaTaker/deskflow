@@ -281,10 +281,21 @@ ServerProxy::ConnectionResult ServerProxy::parseMessage(const uint8_t *code)
     grabClipboard();
   }
 
-  else if (memcmp(code, kMsgClipboardRequest, 4) == 0) {
+  else if (memcmp(code, kMsgMediaUpload, 4) == 0) {
     uint32_t token;
-    if (ProtocolUtil::readf(m_stream, kMsgClipboardRequest + 4, &token)) {
-      m_client->serveClipboardPaste(token);
+    uint16_t port;
+    std::string ticket;
+    if (ProtocolUtil::readf(m_stream, kMsgMediaUpload + 4, &token, &port, &ticket)) {
+      m_client->uploadClipboardMedia(token, port, ticket);
+    }
+  }
+
+  else if (memcmp(code, kMsgMediaDownload, 4) == 0) {
+    uint32_t token, requestId;
+    uint16_t port;
+    std::string ticket;
+    if (ProtocolUtil::readf(m_stream, kMsgMediaDownload + 4, &token, &requestId, &port, &ticket)) {
+      m_client->downloadClipboardMedia(token, requestId, port, ticket);
     }
   }
 
@@ -538,8 +549,9 @@ void ServerProxy::setClipboard()
   ClipboardID id;
   uint32_t seq;
 
+  const auto &limits = m_client->clipboardLimits();
   auto r = ClipboardChunk::assemble(
-      m_stream, m_clipboardDataCached, id, seq, m_clipboardChunkState, m_client->getMaximumClipboardReceiveSizeBytes()
+      m_stream, m_clipboardDataCached, id, seq, m_clipboardChunkState, limits.clipboardWireLimit(), 0
   );
 
   if (r == TransferState::Started) {
@@ -548,14 +560,21 @@ void ServerProxy::setClipboard()
   } else if (r == TransferState::Finished) {
     LOG_DEBUG("received clipboard %d size=%zu", id, m_clipboardDataCached.size());
 
-    if (id == kClipboardPaste) {
-      m_client->receiveClipboardPaste(seq, std::exchange(m_clipboardDataCached, {}));
+    if (id >= kClipboardEnd) {
+      requestDisconnect("unexpected media on the control connection");
       return;
     }
 
     // forward
     Clipboard clipboard;
     clipboard.unmarshall(m_clipboardDataCached, 0);
+    for (int f = static_cast<int>(IClipboard::Format::Bitmap); f <= static_cast<int>(IClipboard::Format::Files); ++f) {
+      clipboard.take(static_cast<IClipboard::Format>(f));
+    }
+    if (!m_client->supportsClipboardMedia()) {
+      clipboard.take(IClipboard::Format::Offer);
+    }
+    limits.trimText(clipboard);
     m_client->setClipboard(id, &clipboard);
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();
@@ -566,14 +585,9 @@ void ServerProxy::setClipboard()
   }
 }
 
-void ServerProxy::requestClipboardPaste(uint32_t token)
+void ServerProxy::requestClipboardPaste(uint32_t token, uint32_t requestId)
 {
-  ProtocolUtil::writef(m_stream, kMsgClipboardRequest, token);
-}
-
-void ServerProxy::sendClipboardPaste(uint32_t token, std::string data)
-{
-  m_clipboardSender.sendClipboard(std::move(data), kClipboardPaste, token);
+  ProtocolUtil::writef(m_stream, kMsgMediaPasteRequest, token, requestId);
 }
 
 void ServerProxy::grabClipboard()

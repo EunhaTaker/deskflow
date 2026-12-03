@@ -7,6 +7,11 @@
  */
 
 #include "ClipboardTests.h"
+#include "common/ClipboardFiles.h"
+#include "deskflow/ClipboardMedia.h"
+
+#include <QFile>
+#include <QTemporaryDir>
 
 #include "deskflow/Clipboard.h"
 #include "deskflow/ClipboardPaste.h"
@@ -266,22 +271,114 @@ void ClipboardTests::keepsMediaAtSourceUntilRequested()
   clipboard.close();
 
   ClipboardPasteStore source;
-  source.offer(clipboard, kClipboardClipboard, 1024);
+  source.offer(clipboard, kClipboardClipboard, ClipboardLimits{1024, 1024, 1024});
   const auto offer = ClipboardOffer::read(&clipboard);
   QVERIFY(offer.token != 0);
   QVERIFY(offer.has(PNG));
   QCOMPARE(offer.fileCount, 0);
   QCOMPARE(clipboard.marshall().find("original PNG data"), std::string::npos);
-  QCOMPARE(source.get(offer.token ^ 1u), std::string{});
+  QVERIFY(!source.get(offer.token ^ 1u));
 
   Clipboard pasted;
-  pasted.unmarshall(source.get(offer.token), 0);
+  const auto snapshot = source.get(offer.token);
+  QVERIFY(snapshot);
+  pasted.unmarshall(snapshot->images, 0);
   pasted.open(0);
   QCOMPARE(pasted.get(PNG), "original PNG data");
   QVERIFY(!pasted.has(Text));
   pasted.close();
   source.clear();
-  QVERIFY(source.get(offer.token).empty());
+  QVERIFY(!source.get(offer.token));
+}
+
+void ClipboardTests::enforcesSeparatePasteLimits()
+{
+  using enum IClipboard::Format;
+  const QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  QFile file(directory.filePath(QStringLiteral("test.txt")));
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write(QByteArray(256, 'f')), 256);
+  file.close();
+
+  Clipboard clipboard;
+  clipboard.open(0);
+  clipboard.add(Text, "text");
+  clipboard.add(PNG, std::string(256, 'i'));
+  clipboard.setLocalFilePaths({file.fileName()});
+  clipboard.close();
+  ClipboardPasteStore source;
+  const ClipboardLimits onlyFiles{0, 128, 4096};
+  source.offer(clipboard, kClipboardClipboard, onlyFiles);
+  auto offer = ClipboardOffer::read(&clipboard);
+  QVERIFY(offer.has(Files));
+  QVERIFY(!offer.has(PNG));
+  QCOMPARE(offer.fileCount, 1);
+  clipboard.open(0);
+  QVERIFY(!clipboard.has(Text));
+  clipboard.close();
+  const auto fileReply = source.get(offer.token);
+  QVERIFY(fileReply);
+  QCOMPARE(fileReply->paths, QList<QString>{file.fileName()});
+  const auto filePayload = writeClipboardMedia(*fileReply, onlyFiles);
+  QVERIFY(filePayload);
+  const auto copied = readClipboardMedia(filePayload, onlyFiles);
+  QVERIFY(copied);
+  QCOMPARE(copied->paths.size(), 1);
+  QFile copiedFile(copied->paths.front());
+  QVERIFY(copiedFile.open(QIODevice::ReadOnly));
+  QCOMPARE(copiedFile.readAll(), QByteArray(256, 'f'));
+  const ClipboardLimits fileBudgetTooSmall{0, 4096, 128};
+  QVERIFY(!readClipboardMedia(filePayload, fileBudgetTooSmall));
+
+  clipboard.open(0);
+  clipboard.empty();
+  clipboard.setLocalFilePaths({file.fileName()});
+  clipboard.add(PNG, std::string(256, 'i'));
+  clipboard.close();
+  source.offer(clipboard, kClipboardClipboard, fileBudgetTooSmall);
+  offer = ClipboardOffer::read(&clipboard);
+  QVERIFY(offer.has(PNG));
+  QVERIFY(offer.has(Files));
+  const auto imageReply = source.get(offer.token);
+  QVERIFY(imageReply);
+  const auto imagePayload = writeClipboardMedia(*imageReply, fileBudgetTooSmall);
+  QVERIFY(imagePayload);
+  const auto pasted = readClipboardMedia(imagePayload, fileBudgetTooSmall);
+  QVERIFY(pasted);
+  QVERIFY(pasted->paths.empty());
+  QVERIFY(!pasted->images.empty());
+  QVERIFY(!readClipboardMedia(imagePayload, onlyFiles));
+
+  const auto legacyLimits = ClipboardLimits::fromOptions({kOptionClipboardSharingSize, 3 * 1024});
+  QCOMPARE(legacyLimits.pasteWireLimit(), 3u * 1024 * 1024);
+  const auto independentLimits = ClipboardLimits::fromOptions(
+      {kOptionClipboardFileSize, 128 * 1024, kOptionClipboardSharingSize, 0, kOptionClipboardImageSize, 3 * 1024}
+  );
+  QCOMPARE(independentLimits.clipboardWireLimit(), 20u);
+  QCOMPARE(independentLimits.pasteWireLimit(), 131u * 1024 * 1024);
+
+  constexpr qint64 largeFileSize = 65 * 1024 * 1024;
+  QVERIFY(file.open(QIODevice::ReadWrite));
+  QVERIFY(file.resize(largeFileSize));
+  QVERIFY(file.seek(largeFileSize - 1));
+  QCOMPARE(file.write("x", 1), 1);
+  file.close();
+
+  const ClipboardMediaSource largeSource{{}, {file.fileName()}};
+  const auto defaultFileLimit = ClipboardLimits::fromOptions({kOptionClipboardFileSize, 64 * 1024});
+  QVERIFY(!writeClipboardMedia(largeSource, defaultFileLimit));
+  const auto largePayload = writeClipboardMedia(largeSource, independentLimits);
+  QVERIFY(largePayload);
+  QVERIFY(!readClipboardMedia(largePayload, defaultFileLimit));
+  const auto largePaste = readClipboardMedia(largePayload, independentLimits);
+  QVERIFY(largePaste);
+  QCOMPARE(largePaste->paths.size(), 1);
+  QFile largeCopy(largePaste->paths.front());
+  QVERIFY(largeCopy.open(QIODevice::ReadOnly));
+  QCOMPARE(largeCopy.size(), largeFileSize);
+  QVERIFY(largeCopy.seek(largeFileSize - 1));
+  QCOMPARE(largeCopy.read(1), QByteArray("x"));
 }
 
 QTEST_MAIN(ClipboardTests)

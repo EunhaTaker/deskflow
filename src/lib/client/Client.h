@@ -17,6 +17,7 @@
 #include "deskflow/ClipboardPaste.h"
 #include "net/NetworkAddress.h"
 
+#include <QByteArray>
 #include <climits>
 #include <string>
 
@@ -26,6 +27,7 @@ namespace deskflow {
 class Computer;
 }
 class ServerProxy;
+class ClipboardMediaTransport;
 class IDataSocket;
 class ISocketFactory;
 namespace deskflow {
@@ -162,9 +164,10 @@ public:
   {
     return m_resolvedAddressesCount;
   }
-  size_t getMaximumClipboardReceiveSizeBytes() const;
-  void serveClipboardPaste(uint32_t token);
-  void receiveClipboardPaste(uint32_t token, std::string data);
+  const ClipboardLimits &clipboardLimits() const;
+  bool supportsClipboardMedia() const;
+  void uploadClipboardMedia(uint32_t token, uint16_t port, const std::string &ticket);
+  void downloadClipboardMedia(uint32_t token, uint32_t requestId, uint16_t port, const std::string &ticket);
 
   //@}
 
@@ -239,6 +242,8 @@ private:
   IClipboard::Time m_timeClipboard[kClipboardEnd];
   std::string m_dataClipboard[kClipboardEnd];
   ClipboardPasteStore m_clipboardPaste;
+  std::shared_ptr<ClipboardMediaTransport> m_clipboardMedia;
+  QByteArray m_mediaFingerprint;
   std::shared_ptr<ClipboardPasteRequest> m_pendingPaste;
   IEventQueue *m_events = nullptr;
   bool m_useSecureNetwork = false;
@@ -247,6 +252,6 @@ private:
   bool m_hasRelativeRestorePosition = false;
   int32_t m_relativeRestoreX = 0;
   int32_t m_relativeRestoreY = 0;
-  size_t m_maximumClipboardSize = INT_MAX;
+  ClipboardLimits m_clipboardLimits;
   size_t m_resolvedAddressesCount = 0;
 };

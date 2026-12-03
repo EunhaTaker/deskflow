@@ -45,7 +45,7 @@ static const int16_t kProtocolMajorVersion = 1;
  * @note When incrementing the minor version, the Deskflow application version should also increment
  * @since Protocol version 1.0
  */
-static const int16_t kProtocolMinorVersion = 8;
+static const int16_t kProtocolMinorVersion = 9;
 
 /**
  * @brief Default TCP port for Deskflow connections
@@ -405,7 +405,9 @@ extern const char *const kMsgCLeave;
  * @since Protocol version 1.0
  */
 extern const char *const kMsgCClipboard;
-extern const char *const kMsgClipboardRequest;
+extern const char *const kMsgMediaPasteRequest;
+extern const char *const kMsgMediaUpload;
+extern const char *const kMsgMediaDownload;
 
 /**
  * @brief Screensaver state change

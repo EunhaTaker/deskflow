@@ -10,7 +10,9 @@
 
 #include "base/IEventQueue.h"
 #include "base/Log.h"
+#include "common/Settings.h"
 #include "deskflow/AppUtil.h"
+#include "deskflow/ClipboardMedia.h"
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
 #include "deskflow/IPlatformComputer.h"
@@ -25,6 +27,9 @@
 #include "server/ClientProxyUnknown.h"
 #include "server/PrimaryClient.h"
 
+#include <QRandomGenerator>
+#include <QThreadPool>
+#include <QtEndian>
 #ifdef _WIN32
 #include <algorithm>
 #include <array>
@@ -35,6 +40,17 @@
 #include <ctime>
 
 using namespace deskflow::server;
+
+namespace {
+QByteArray clipboardMediaTicket()
+{
+  QByteArray ticket(ClipboardMediaTransport::ticketSize, Qt::Uninitialized);
+  for (qsizetype offset = 0; offset < ticket.size(); offset += sizeof(uint32_t)) {
+    qToBigEndian(QRandomGenerator::system()->generate(), ticket.data() + offset);
+  }
+  return ticket;
+}
+} // namespace
 
 //
 // Server
@@ -54,6 +70,19 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
   assert(m_computer != nullptr);
 
   std::string primaryName = getName(primaryClient);
+  if (Settings::value(Settings::Security::TlsEnabled).toBool()) {
+    m_clipboardMedia = std::make_unique<ClipboardMediaTransport>();
+    m_clipboardMediaPort = m_clipboardMedia->listen(
+        QString::fromStdString(config.getDeskflowAddress().getHostname()),
+        Settings::value(Settings::Security::Certificate).toString()
+    );
+    if (m_clipboardMediaPort != 0) {
+      LOG_INFO("clipboard media TLS listener on TCP port %u", m_clipboardMediaPort);
+    } else {
+      LOG_WARN("could not start the clipboard media TLS listener");
+      m_clipboardMedia.reset();
+    }
+  }
 
   // clear clipboards
   for (auto &clipboard : m_clipboards) {
@@ -69,9 +98,12 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
   // install event handlers
   m_events->addHandler(EventTypes::Timer, this, [this](const auto &) { handleSwitchWaitTimeout(); });
   m_events->addHandler(EventTypes::ClipboardPasteRequested, m_primaryClient->getEventTarget(), [this](const auto &e) {
+    if (m_pendingLocalPaste) {
+      m_pendingLocalPaste->complete({});
+    }
     m_pendingLocalPaste = static_cast<const ClipboardPasteEvent *>(e.getDataObject())->request;
     if (!m_pendingLocalPaste->expired()) {
-      requestClipboardPaste(m_primaryClient, m_pendingLocalPaste->token());
+      requestClipboardPaste(m_primaryClient, m_pendingLocalPaste->token(), m_pendingLocalPaste->id());
     }
   });
   m_events->addHandler(EventTypes::KeyStateKeyDown, m_inputFilter, [this](const auto &e) { handleKeyDownEvent(e); });
@@ -174,6 +206,7 @@ Server::~Server()
   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
   m_events->removeHandler(Timer, this);
   m_events->removeHandler(ClipboardPasteRequested, m_primaryClient->getEventTarget());
+  stopClipboardMediaTimer();
   if (m_pendingLocalPaste) {
     m_pendingLocalPaste->complete({});
   }
@@ -207,58 +240,139 @@ Server::~Server()
   removeClient(m_primaryClient);
 }
 
-size_t Server::getMaximumClipboardSizeBytes() const
+const ClipboardLimits &Server::clipboardLimits() const
 {
-  return m_maximumClipboardSize * 1024;
+  return m_clipboardLimits;
 }
 
-void Server::requestClipboardPaste(BaseClientProxy *requester, uint32_t token)
+void Server::requestClipboardPaste(BaseClientProxy *requester, uint32_t token, uint32_t requestId)
 {
   const auto &clipboard = m_clipboards[kClipboardClipboard];
   const auto offer = ClipboardOffer::read(&clipboard.m_clipboard);
-  auto owner = m_clients.find(clipboard.m_clipboardOwner);
-  if (!m_enableClipboard || getMaximumClipboardSizeBytes() == 0 || token == 0 || token != offer.token ||
-      owner == m_clients.end() || requester == owner->second || !m_clientSet.contains(requester)) {
-    if (requester == m_primaryClient) {
-      m_pendingLocalPaste->complete({});
-      m_pendingLocalPaste.reset();
-    } else {
-      requester->sendClipboardPaste(token, {});
+  const auto owner = m_clients.find(clipboard.m_clipboardOwner);
+  if (!m_enableClipboard || !m_clipboardMedia || m_clipboardLimits.pasteWireLimit() == 0 || token == 0 ||
+      token != offer.token || requestId == 0 || owner == m_clients.end() || requester == owner->second ||
+      !m_clientSet.contains(requester) || (requester != m_primaryClient && !requester->supportsClipboardMedia()) ||
+      (owner->second != m_primaryClient && !owner->second->supportsClipboardMedia())) {
+    finishClipboardMedia(requester, token, requestId, {});
+    return;
+  }
+
+  if (auto previous = m_clipboardPasteRoutes.find(requester); previous != m_clipboardPasteRoutes.end()) {
+    if (previous->second.requestId != requestId) {
+      finishClipboardMedia(requester, token, requestId, {});
     }
+    return;
+  }
+  if (auto download = m_clipboardMediaDownloads.find(requester);
+      download != m_clipboardMediaDownloads.end() && !download->second.done->load()) {
+    finishClipboardMedia(requester, token, requestId, {});
     return;
   }
 
   auto *source = owner->second;
-  m_clipboardPasteRoutes.insert_or_assign(requester, ClipboardPasteRoute{source, token});
+  auto result = std::make_shared<std::promise<ClipboardMediaPayload>>();
+  auto ticket = source == m_primaryClient ? QByteArray{} : clipboardMediaTicket();
+  m_clipboardPasteRoutes.insert_or_assign(
+      requester,
+      ClipboardPasteRoute{
+          source, token, requestId, ticket, result->get_future(),
+          std::chrono::steady_clock::now() + std::chrono::seconds(120)
+      }
+  );
+  if (!m_clipboardMediaTimer) {
+    m_clipboardMediaTimer = m_events->newTimer(0.025, nullptr);
+    m_events->addHandler(EventTypes::Timer, m_clipboardMediaTimer, [this](const auto &) {
+      checkClipboardMediaTransfers();
+    });
+  }
   if (source == m_primaryClient) {
-    receiveClipboardPaste(source, token, m_clipboardPaste.get(token));
+    const auto contents = m_clipboardPaste.get(token);
+    QThreadPool::globalInstance()->start([result, contents, limits = m_clipboardLimits] {
+      result->set_value(contents ? writeClipboardMedia(*contents, limits) : nullptr);
+    });
   } else {
-    source->requestClipboardPaste(token);
+    auto limits = m_clipboardLimits;
+    if (!offer.has(IClipboard::Format::Files)) {
+      limits.fileBytes = 0;
+    }
+    bool hasImage = false;
+    for (int f = static_cast<int>(IClipboard::Format::Bitmap); f <= static_cast<int>(IClipboard::Format::SVG); ++f) {
+      hasImage |= offer.has(static_cast<IClipboard::Format>(f));
+    }
+    if (!hasImage) {
+      limits.imageBytes = 0;
+    }
+    m_clipboardMedia->expectUpload(ticket, limits.pasteWireLimit(), [result](ClipboardMediaPayload payload) {
+      result->set_value(std::move(payload));
+    });
+    source->requestClipboardUpload(token, m_clipboardMediaPort, ticket.toStdString());
   }
 }
 
-void Server::receiveClipboardPaste(BaseClientProxy *source, uint32_t token, std::string data)
+void Server::checkClipboardMediaTransfers()
 {
-  const auto &clipboard = m_clipboards[kClipboardClipboard];
-  if (!m_enableClipboard || token != ClipboardOffer::read(&clipboard.m_clipboard).token ||
-      getName(source) != clipboard.m_clipboardOwner || data.size() > getMaximumClipboardSizeBytes()) {
-    data.clear();
-  }
   for (auto it = m_clipboardPasteRoutes.begin(); it != m_clipboardPasteRoutes.end();) {
-    const auto &[expectedSource, expectedToken] = it->second;
-    if (expectedSource != source || expectedToken != token) {
+    auto &route = it->second;
+    const bool ready = route.payload.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    if (!ready && std::chrono::steady_clock::now() < route.deadline) {
       ++it;
       continue;
     }
-    if (it->first == m_primaryClient) {
-      if (m_pendingLocalPaste && m_pendingLocalPaste->token() == token) {
-        m_pendingLocalPaste->complete(data);
-        m_pendingLocalPaste.reset();
-      }
-    } else {
-      it->first->sendClipboardPaste(token, data);
+    if (!ready) {
+      m_clipboardMedia->cancel(route.uploadTicket);
     }
+    auto *requester = it->first;
+    const auto token = route.token;
+    const auto request = route.requestId;
+    auto payload = ready ? route.payload.get() : nullptr;
     it = m_clipboardPasteRoutes.erase(it);
+    finishClipboardMedia(requester, token, request, std::move(payload));
+  }
+  std::erase_if(m_clipboardMediaDownloads, [](const auto &entry) { return entry.second.done->load(); });
+  if (m_clipboardPasteRoutes.empty() && m_clipboardMediaDownloads.empty()) {
+    stopClipboardMediaTimer();
+  }
+}
+
+void Server::finishClipboardMedia(
+    BaseClientProxy *requester, uint32_t token, uint32_t requestId, ClipboardMediaPayload payload
+)
+{
+  if (!m_enableClipboard) {
+    payload.reset();
+  }
+  if (requester == m_primaryClient) {
+    const auto request = m_pendingLocalPaste;
+    if (!request || request->id() != requestId || request->expired()) {
+      return;
+    }
+    if (!payload) {
+      request->complete({});
+    } else {
+      QThreadPool::globalInstance()->start([request, payload = std::move(payload), limits = m_clipboardLimits] {
+        request->complete(readClipboardMedia(payload, limits));
+      });
+    }
+  } else if (requester->supportsClipboardMedia()) {
+    if (payload) {
+      const auto ticket = clipboardMediaTicket();
+      auto done = std::make_shared<std::atomic_bool>(false);
+      m_clipboardMediaDownloads.insert_or_assign(requester, ClipboardMediaDownload{ticket, done});
+      m_clipboardMedia->provideDownload(ticket, std::move(payload), [done] { done->store(true); });
+      requester->sendClipboardDownload(token, requestId, m_clipboardMediaPort, ticket.toStdString());
+    } else {
+      requester->sendClipboardDownload(token, requestId, 0, {});
+    }
+  }
+}
+
+void Server::stopClipboardMediaTimer()
+{
+  if (m_clipboardMediaTimer) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardMediaTimer);
+    m_events->deleteTimer(m_clipboardMediaTimer);
+    m_clipboardMediaTimer = nullptr;
   }
 }
 
@@ -555,10 +669,7 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     if (m_enableClipboard && !m_active->hasPendingClipboardRead()) {
       // send the clipboard data to new active computer
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-        // Hackity hackity hack
-        if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
-          continue;
-        }
+        m_clipboardLimits.trimText(m_clipboards[id].m_clipboard);
         m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
       }
     }
@@ -1146,6 +1257,7 @@ void Server::processOptions()
   }
 
   bool newRelativeMoves = m_relativeMoves;
+  OptionsList clipboardOptions;
   for (auto [optionId, optionValue] : *options) {
     const OptionID id = optionId;
     const OptionValue value = optionValue;
@@ -1172,18 +1284,12 @@ void Server::processOptions()
       if (!m_enableClipboard) {
         LOG_INFO("clipboard sharing is disabled");
       }
-    } else if (id == kOptionClipboardSharingSize) {
-      if (value <= 0) {
-        m_maximumClipboardSize = 0;
-        LOG_INFO(
-            "clipboard sharing is disabled because the "
-            "maximum shared clipboard size is set to 0"
-        );
-      } else {
-        m_maximumClipboardSize = static_cast<size_t>(value);
-      }
+    } else if (id == kOptionClipboardSharingSize || id == kOptionClipboardImageSize || id == kOptionClipboardFileSize) {
+      clipboardOptions.push_back(id);
+      clipboardOptions.push_back(static_cast<uint32_t>(value));
     }
   }
+  m_clipboardLimits = ClipboardLimits::fromOptions(clipboardOptions);
   if (m_relativeMoves && !newRelativeMoves) {
     stopRelativeMoves();
   }
@@ -1223,7 +1329,7 @@ void Server::handleShapeChanged(BaseClientProxy *client)
 
 void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber)
 {
-  if (!m_enableClipboard || (m_maximumClipboardSize == 0)) {
+  if (!m_enableClipboard) {
     return;
   }
 
@@ -1516,16 +1622,20 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   }
 
   if (sender == m_primaryClient) {
-    m_clipboardPaste.offer(clipboard.m_clipboard, id, getMaximumClipboardSizeBytes());
+    m_clipboardPaste.offer(clipboard.m_clipboard, id, m_clipboardLimits, m_clipboardMedia != nullptr);
   } else {
     // An older peer may still send eager media. Forward only announced media.
     for (int f = static_cast<int>(IClipboard::Format::Bitmap); f <= static_cast<int>(IClipboard::Format::Files); ++f) {
       clipboard.m_clipboard.take(static_cast<IClipboard::Format>(f));
     }
+    if (!m_clipboardMedia || !sender->supportsClipboardMedia()) {
+      clipboard.m_clipboard.take(IClipboard::Format::Offer);
+    }
+    m_clipboardLimits.trimText(clipboard.m_clipboard);
   }
   std::string data = clipboard.m_clipboard.marshall();
-  if (data.size() > m_maximumClipboardSize * 1024) {
-    LOG_WARN("not sending clipboard data, exceeds limit: %i KB", m_maximumClipboardSize);
+  if (data.size() > m_clipboardLimits.clipboardWireLimit()) {
+    LOG_WARN("not sending clipboard announcement, exceeds limit");
     return;
   }
 
@@ -1992,15 +2102,15 @@ bool Server::addClient(BaseClientProxy *client)
 
 bool Server::removeClient(BaseClientProxy *client)
 {
-  m_clipboardPasteRoutes.erase(client);
+  if (auto download = m_clipboardMediaDownloads.find(client); download != m_clipboardMediaDownloads.end()) {
+    m_clipboardMedia->cancel(download->second.ticket);
+    m_clipboardMediaDownloads.erase(download);
+  }
   for (auto it = m_clipboardPasteRoutes.begin(); it != m_clipboardPasteRoutes.end();) {
-    if (it->second.source == client) {
-      const auto token = it->second.token;
-      if (it->first == m_primaryClient && m_pendingLocalPaste && m_pendingLocalPaste->token() == token) {
-        m_pendingLocalPaste->complete({});
-        m_pendingLocalPaste.reset();
-      } else {
-        it->first->sendClipboardPaste(token, {});
+    if (it->first == client || it->second.source == client) {
+      m_clipboardMedia->cancel(it->second.uploadTicket);
+      if (it->first != client) {
+        finishClipboardMedia(it->first, it->second.token, it->second.requestId, {});
       }
       it = m_clipboardPasteRoutes.erase(it);
     } else {

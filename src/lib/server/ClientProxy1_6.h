@@ -24,12 +24,15 @@ public:
   void setClipboard(ClipboardID id, const IClipboard *clipboard) override;
   bool recvClipboard() override;
   bool parseMessage(const uint8_t *code) override;
-  void requestClipboardPaste(uint32_t token) override;
-  void sendClipboardPaste(uint32_t token, std::string data) override;
+  void enableClipboardMedia();
+  bool supportsClipboardMedia() const override;
+  void requestClipboardUpload(uint32_t token, uint16_t port, const std::string &ticket) override;
+  void sendClipboardDownload(uint32_t token, uint32_t request, uint16_t port, const std::string &ticket) override;
 
 private:
   IEventQueue *m_events;
   StreamChunker m_clipboardSender;
+  bool m_clipboardMediaEnabled = false;
   std::string m_clipboardDataCached;
   ClipboardChunkAssemblyState m_clipboardChunkState;
 };

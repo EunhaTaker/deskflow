@@ -15,17 +15,16 @@
 #include "base/Log.h"
 #include "base/TMethodJob.h"
 #include "client/Client.h"
-#include "common/ClipboardFiles.h"
 #include "common/Constants.h"
 #include "common/Settings.h"
 #include "deskflow/App.h"
 #include "deskflow/ClientApp.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardPaste.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "deskflow/OptionTypes.h"
 #include "platform/MSWindowsClipboard.h"
-#include "platform/MSWindowsClipboardFiles.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
 #include "platform/MSWindowsKeyState.h"
@@ -446,24 +445,25 @@ void MSWindowsComputer::screensaver(bool activate)
 void MSWindowsComputer::resetOptions()
 {
   m_desks->resetOptions();
+  if (!m_clipboardSharingEnabled || m_clipboardFileLimit != kDefaultClipboardFileLimit) {
+    m_clipboardSharingEnabled = true;
+    m_clipboardFileLimit = kDefaultClipboardFileLimit;
+    resetClipboardSnapshot();
+  }
 }
 
 void MSWindowsComputer::setOptions(const OptionsList &options)
 {
   m_desks->setOptions(options);
+  const bool wasEnabled = m_clipboardSharingEnabled;
   for (size_t i = 0; i + 1 < options.size(); i += 2) {
     if (options[i] == kOptionClipboardSharing) {
       m_clipboardSharingEnabled = options[i + 1] != 0;
-    } else if (options[i] == kOptionClipboardSharingSize) {
-      const auto limit = std::max<int32_t>(0, static_cast<int32_t>(options[i + 1]));
-      const auto limitBytes = static_cast<qsizetype>(limit) * 1024;
-      if (m_clipboardLimitBytes != limitBytes) {
-        m_clipboardLimitBytes = limitBytes;
-        resetClipboardSnapshot();
-      }
     }
   }
-  if (!m_clipboardSharingEnabled || m_clipboardLimitBytes == 0) {
+  const auto limit = static_cast<qsizetype>(ClipboardLimits::fromOptions(options).fileBytes);
+  if (wasEnabled != m_clipboardSharingEnabled || limit != m_clipboardFileLimit) {
+    m_clipboardFileLimit = limit;
     resetClipboardSnapshot();
   }
 }
@@ -497,8 +497,8 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 bool MSWindowsComputer::hasPendingClipboardRead() const
 {
   const DWORD sequence = GetClipboardSequenceNumber();
-  return m_isEnabled && m_clipboardSharingEnabled && m_clipboardLimitBytes > 0 && sequence != 0 &&
-         sequence != m_snapshotClipboardSequence && GetClipboardOwner() != m_window && !MSWindowsClipboard::ownsOffer();
+  return m_isEnabled && m_clipboardSharingEnabled && sequence != 0 && sequence != m_snapshotClipboardSequence &&
+         GetClipboardOwner() != m_window && !MSWindowsClipboard::ownsOffer();
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1428,7 +1428,7 @@ bool MSWindowsComputer::onDisplayChange()
 
 void MSWindowsComputer::startClipboardRead(DWORD sequence) const
 {
-  if (!m_isEnabled || !m_clipboardSharingEnabled || m_clipboardLimitBytes == 0) {
+  if (!m_isEnabled || !m_clipboardSharingEnabled) {
     return;
   }
 
@@ -1445,34 +1445,14 @@ void MSWindowsComputer::startClipboardRead(DWORD sequence) const
   // Keep that work off the thread that handles keyboard and mouse input.
   try {
     m_discardClipboardRead = false;
-    m_clipboardReader = std::thread([this, limit = m_clipboardLimitBytes] {
+    m_clipboardReader = std::thread([this, shareFiles = m_clipboardFileLimit > 0] {
       std::unique_ptr<Clipboard> snapshot;
       std::pair<DWORD, DWORD> sequenceRange{};
       try {
         snapshot = std::make_unique<Clipboard>();
-        MSWindowsClipboard source(nullptr);
+        MSWindowsClipboard source(nullptr, std::nullopt, shareFiles);
         if (Clipboard::copy(snapshot.get(), &source)) {
           sequenceRange = source.sequenceRange();
-          constexpr qsizetype clipboardEnvelopeSize = 13;
-          if (limit > clipboardEnvelopeSize && IsClipboardFormatAvailable(CF_HDROP)) {
-            MSWindowsClipboard files(nullptr, sequenceRange.second);
-            if (files.open(0)) {
-              const auto paths = MSWindowsClipboardFiles::pathsFromHandle(GetClipboardData(CF_HDROP));
-              files.close();
-              sequenceRange.second = files.sequenceRange().second;
-
-              // Release the system clipboard before reading file contents from disk.
-              const auto contents = ClipboardFiles::pack(paths, limit - clipboardEnvelopeSize);
-              if (!contents.empty()) {
-                snapshot->open(0);
-                snapshot->add(IClipboard::Format::Files, contents);
-                snapshot->close();
-              }
-            } else {
-              snapshot.reset();
-              sequenceRange = {};
-            }
-          }
         } else {
           snapshot.reset();
         }
@@ -1500,7 +1480,7 @@ void MSWindowsComputer::onClipboardRead()
   m_clipboardReader.join();
   m_clipboardReadReady = false;
   auto snapshot = std::move(m_readingClipboard);
-  if (!m_isEnabled || !m_clipboardSharingEnabled || m_clipboardLimitBytes == 0) {
+  if (!m_isEnabled || !m_clipboardSharingEnabled) {
     return;
   }
 

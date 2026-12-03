@@ -82,8 +82,16 @@ public:
   virtual void secureInputNotification(const std::string &app) const = 0;
   std::string getName() const override;
   virtual deskflow::IStream *getStream() const = 0;
-  virtual void requestClipboardPaste(uint32_t) {}
-  virtual void sendClipboardPaste(uint32_t, std::string) {}
+  virtual bool supportsClipboardMedia() const
+  {
+    return false;
+  }
+  virtual void requestClipboardUpload(uint32_t, uint16_t, const std::string &)
+  {
+  }
+  virtual void sendClipboardDownload(uint32_t, uint32_t, uint16_t, const std::string &)
+  {
+  }
 
 private:
   std::string m_name;

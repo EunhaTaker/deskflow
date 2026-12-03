@@ -6,6 +6,7 @@
 
 #include "common/ClipboardFiles.h"
 
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -16,6 +17,7 @@
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <filesystem>
 #include <limits>
@@ -31,11 +33,14 @@ constexpr quint32 directoryMarker = std::numeric_limits<quint32>::max();
 constexpr size_t maxEntryCount = 8192;
 constexpr unsigned maxDepth = 64;
 constexpr size_t retainedTransfers = 16;
+constexpr size_t transferBlockSize = 64 * 1024;
+constexpr qsizetype maxBufferedPayloadSize = 64 * 1024 * 1024;
 
 struct FileEntry
 {
   QString name;
-  std::optional<std::string_view> contents;
+  std::optional<qint64> offset;
+  qint64 size = 0;
   std::vector<FileEntry> children;
 };
 
@@ -53,24 +58,38 @@ bool isPortableName(const QString &name)
          !reserved.match(name.section(u'.', 0, 0).trimmed()).hasMatch();
 }
 
-void appendSize(std::string &data, quint32 size)
+bool writeSize(QIODevice &output, quint32 size)
 {
   char encoded[sizeof(size)];
   qToBigEndian(size, encoded);
-  data.append(encoded, sizeof(encoded));
+  return output.write(encoded, sizeof(encoded)) == sizeof(encoded);
 }
 
-bool readSize(std::string_view &data, quint32 &size)
+bool readSize(QIODevice &input, qint64 end, quint32 &size)
 {
-  if (data.size() < sizeof(size)) {
+  char encoded[sizeof(size)];
+  if (end - input.pos() < static_cast<qint64>(sizeof(encoded)) ||
+      input.read(encoded, sizeof(encoded)) != sizeof(encoded)) {
     return false;
   }
-  size = qFromBigEndian<quint32>(data.data());
-  data.remove_prefix(sizeof(size));
+  size = qFromBigEndian<quint32>(encoded);
   return true;
 }
 
-bool packEntry(const QFileInfo &info, std::string &data, size_t limit, size_t &entriesLeft, unsigned depth)
+bool copyBytes(QIODevice &input, QIODevice &output, qint64 remaining)
+{
+  std::array<char, transferBlockSize> buffer;
+  while (remaining > 0) {
+    const auto size = input.read(buffer.data(), std::min(remaining, static_cast<qint64>(buffer.size())));
+    if (size <= 0 || output.write(buffer.data(), size) != size) {
+      return false;
+    }
+    remaining -= size;
+  }
+  return true;
+}
+
+bool packEntry(const QFileInfo &info, QIODevice &output, qint64 end, size_t &entriesLeft, unsigned depth)
 {
   const auto name = info.fileName();
   if (depth > maxDepth || entriesLeft == 0 || info.isSymLink() || info.isJunction() || !isPortableName(name)) {
@@ -79,35 +98,35 @@ bool packEntry(const QFileInfo &info, std::string &data, size_t limit, size_t &e
   --entriesLeft;
 
   const auto nameBytes = name.toUtf8();
-  const auto headerSize = 2 * sizeof(quint32) + static_cast<size_t>(nameBytes.size());
-  if (headerSize > limit - data.size()) {
+  const auto headerSize = 2 * static_cast<qint64>(sizeof(quint32)) + nameBytes.size();
+  const auto available = end - output.pos() - headerSize;
+  if (available < 0 || !writeSize(output, static_cast<quint32>(nameBytes.size()))) {
     return false;
   }
-  const auto available = limit - data.size() - headerSize;
-  appendSize(data, static_cast<quint32>(nameBytes.size()));
 
   if (info.isDir()) {
-    if (sizeof(quint32) > available) {
+    if (available < static_cast<qint64>(sizeof(quint32)) || !writeSize(output, directoryMarker) ||
+        output.write(nameBytes) != nameBytes.size()) {
       return false;
     }
-    appendSize(data, directoryMarker);
-    data.append(nameBytes.constData(), static_cast<size_t>(nameBytes.size()));
-    const auto countOffset = data.size();
-    appendSize(data, 0);
+    const auto countOffset = output.pos();
+    if (!writeSize(output, 0)) {
+      return false;
+    }
 
     quint32 childCount = 0;
     std::error_code error;
     std::filesystem::directory_iterator child(info.filesystemFilePath(), error);
-    const std::filesystem::directory_iterator end;
-    while (!error && child != end) {
-      if (!packEntry(QFileInfo(child->path()), data, limit, entriesLeft, depth + 1)) {
+    const std::filesystem::directory_iterator lastChild;
+    while (!error && child != lastChild) {
+      if (!packEntry(QFileInfo(child->path()), output, end, entriesLeft, depth + 1)) {
         return false;
       }
       ++childCount;
       child.increment(error);
     }
-    qToBigEndian(childCount, data.data() + countOffset);
-    return !error;
+    const auto endOfEntry = output.pos();
+    return !error && output.seek(countOffset) && writeSize(output, childCount) && output.seek(endOfEntry);
   }
 
   QFile file(info.filePath());
@@ -115,51 +134,47 @@ bool packEntry(const QFileInfo &info, std::string &data, size_t limit, size_t &e
     return false;
   }
   const auto size = file.size();
-  if (size < 0 || static_cast<size_t>(size) > available) {
-    return false;
-  }
-  const auto contents = file.read(size);
-  if (contents.size() != size || file.error() != QFileDevice::NoError || !file.atEnd()) {
-    return false;
-  }
-  appendSize(data, static_cast<quint32>(size));
-  data.append(nameBytes.constData(), static_cast<size_t>(nameBytes.size()));
-  data.append(contents.constData(), static_cast<size_t>(size));
-  return true;
+  return size >= 0 && size < directoryMarker && size <= available && writeSize(output, static_cast<quint32>(size)) &&
+         output.write(nameBytes) == nameBytes.size() && copyBytes(file, output, size) &&
+         file.error() == QFileDevice::NoError && file.atEnd();
 }
 
-std::optional<FileEntry> unpackEntry(std::string_view &data, size_t &entriesLeft, unsigned depth)
+std::optional<FileEntry> unpackEntry(QIODevice &input, qint64 end, size_t &entriesLeft, unsigned depth)
 {
   quint32 nameSize, contentSize;
-  if (depth > maxDepth || entriesLeft == 0 || !readSize(data, nameSize) || !readSize(data, contentSize) ||
-      nameSize > maxNameBytes || nameSize > data.size()) {
+  if (depth > maxDepth || entriesLeft == 0 || !readSize(input, end, nameSize) || !readSize(input, end, contentSize) ||
+      nameSize > maxNameBytes || nameSize > end - input.pos()) {
     return {};
   }
   --entriesLeft;
 
+  const auto nameBytes = input.read(nameSize);
+  if (nameBytes.size() != nameSize) {
+    return {};
+  }
   QStringDecoder decode(
       QStringDecoder::Utf8, QStringConverter::Flag::Stateless | QStringConverter::Flag::ConvertInitialBom
   );
-  FileEntry entry{decode(QByteArrayView(data.data(), nameSize)), {}, {}};
+  FileEntry entry{decode(nameBytes)};
   if (decode.hasError() || !isPortableName(entry.name)) {
     return {};
   }
-  data.remove_prefix(nameSize);
   if (contentSize != directoryMarker) {
-    if (contentSize > data.size()) {
+    const auto offset = input.pos();
+    if (contentSize > end - offset || !input.seek(offset + contentSize)) {
       return {};
     }
-    entry.contents = data.substr(0, contentSize);
-    data.remove_prefix(contentSize);
+    entry.offset = offset;
+    entry.size = contentSize;
     return entry;
   }
 
   quint32 childCount;
-  if (!readSize(data, childCount) || childCount > entriesLeft) {
+  if (!readSize(input, end, childCount) || childCount > entriesLeft) {
     return {};
   }
   for (quint32 i = 0; i < childCount; ++i) {
-    auto child = unpackEntry(data, entriesLeft, depth + 1);
+    auto child = unpackEntry(input, end, entriesLeft, depth + 1);
     if (!child) {
       return {};
     }
@@ -168,44 +183,63 @@ std::optional<FileEntry> unpackEntry(std::string_view &data, size_t &entriesLeft
   return entry;
 }
 
-std::vector<FileEntry> unpack(std::string_view data)
+std::vector<FileEntry> unpack(QIODevice &input, qint64 size)
 {
-  if (data.size() > ClipboardFiles::maxPayloadSize || !data.starts_with(signature)) {
+  const auto start = input.pos();
+  if (input.isSequential() || size < static_cast<qint64>(signature.size()) || size > input.size() - start ||
+      input.read(signature.size()) != QByteArrayView(signature.data(), signature.size())) {
     return {};
   }
-  data.remove_prefix(signature.size());
 
+  const auto end = start + size;
   quint32 count;
-  if (!readSize(data, count) || count == 0 || count > ClipboardFiles::maxFileCount) {
+  if (!readSize(input, end, count) || count == 0 || count > ClipboardFiles::maxFileCount) {
     return {};
   }
   size_t entriesLeft = maxEntryCount;
   std::vector<FileEntry> files;
   files.reserve(count);
   for (quint32 i = 0; i < count; ++i) {
-    auto entry = unpackEntry(data, entriesLeft, 0);
+    auto entry = unpackEntry(input, end, entriesLeft, 0);
     if (!entry) {
       return {};
     }
     files.push_back(std::move(*entry));
   }
-  return data.empty() ? files : std::vector<FileEntry>{};
+  return input.pos() == end ? files : std::vector<FileEntry>{};
 }
 
-bool writeEntry(const FileEntry &entry, const QDir &parent)
+bool writeEntry(QIODevice &input, const FileEntry &entry, const QDir &parent)
 {
   const auto path = parent.filePath(entry.name);
-  if (entry.contents) {
+  if (entry.offset) {
     QFile file(path);
-    const auto size = static_cast<qint64>(entry.contents->size());
-    return file.open(QIODevice::WriteOnly | QIODevice::NewOnly) && file.write(entry.contents->data(), size) == size &&
-           file.flush();
+    return input.seek(*entry.offset) && file.open(QIODevice::WriteOnly | QIODevice::NewOnly) &&
+           copyBytes(input, file, entry.size) && file.flush();
   }
   if (!parent.mkdir(entry.name)) {
     return false;
   }
   const QDir directory(path);
-  return std::ranges::all_of(entry.children, [&](const auto &child) { return writeEntry(child, directory); });
+  return std::ranges::all_of(entry.children, [&](const auto &child) { return writeEntry(input, child, directory); });
+}
+
+QList<QString> writeEntries(QIODevice &input, const std::vector<FileEntry> &files, const QDir &directory)
+{
+  QList<QString> paths;
+  for (const auto &entry : files) {
+    // Top-level selections from different parents can have identical names.
+    const auto folder = QString::number(paths.size());
+    if (!directory.mkdir(folder)) {
+      return {};
+    }
+    const QDir parent(directory.filePath(folder));
+    if (!writeEntry(input, entry, parent)) {
+      return {};
+    }
+    paths.push_back(parent.filePath(entry.name));
+  }
+  return paths;
 }
 
 bool stagedEntryExists(const FileEntry &entry, const QString &path)
@@ -214,8 +248,8 @@ bool stagedEntryExists(const FileEntry &entry, const QString &path)
   if (info.isSymLink() || info.isJunction()) {
     return false;
   }
-  if (entry.contents) {
-    return info.isFile() && info.size() == static_cast<qint64>(entry.contents->size());
+  if (entry.offset) {
+    return info.isFile() && info.size() == entry.size;
   }
   const QDir directory(path);
   return info.isDir() && std::ranges::all_of(entry.children, [&](const auto &child) {
@@ -227,29 +261,62 @@ bool stagedEntryExists(const FileEntry &entry, const QString &path)
 
 std::string ClipboardFiles::pack(const QList<QString> &paths, qsizetype byteLimit)
 {
+  QBuffer buffer;
+  buffer.open(QIODevice::ReadWrite);
+  return packTo(buffer, paths, std::min(byteLimit, maxBufferedPayloadSize)) ? buffer.data().toStdString() : std::string{};
+}
+
+bool ClipboardFiles::packTo(QIODevice &output, const QList<QString> &paths, qsizetype byteLimit)
+{
   if (paths.empty() || paths.size() > maxFileCount || byteLimit < static_cast<qsizetype>(signature.size() + 4)) {
-    return {};
+    return false;
   }
-  std::string data(signature);
-  appendSize(data, static_cast<quint32>(paths.size()));
-  const auto limit = static_cast<size_t>(std::min(byteLimit, maxPayloadSize));
+  const auto end = output.pos() + byteLimit;
+  constexpr auto signatureSize = static_cast<qint64>(signature.size());
+  if (output.isSequential() || output.write(signature.data(), signatureSize) != signatureSize ||
+      !writeSize(output, static_cast<quint32>(paths.size()))) {
+    return false;
+  }
   size_t entriesLeft = maxEntryCount;
   for (const auto &path : paths) {
-    if (path.isEmpty() || !packEntry(QFileInfo(QDir::cleanPath(path)), data, limit, entriesLeft, 0)) {
-      return {};
+    if (path.isEmpty() || !packEntry(QFileInfo(QDir::cleanPath(path)), output, end, entriesLeft, 0)) {
+      return false;
     }
   }
-  return data;
+  return true;
 }
 
 qsizetype ClipboardFiles::count(std::string_view data)
 {
-  return static_cast<qsizetype>(unpack(data).size());
+  if (data.size() > maxBufferedPayloadSize) {
+    return 0;
+  }
+  QBuffer buffer;
+  buffer.setData(QByteArray::fromRawData(data.data(), data.size()));
+  buffer.open(QIODevice::ReadOnly);
+  return static_cast<qsizetype>(unpack(buffer, buffer.size()).size());
+}
+
+QList<QString> ClipboardFiles::extract(QIODevice &input, qint64 size, const QDir &directory)
+{
+  const auto end = input.pos() + size;
+  const auto entries = unpack(input, size);
+  if (entries.empty()) {
+    return {};
+  }
+  auto paths = writeEntries(input, entries, directory);
+  return input.seek(end) ? paths : QList<QString>{};
 }
 
 QList<QString> ClipboardFiles::materialize(std::string_view data)
 {
-  const auto files = unpack(data);
+  if (data.size() > maxBufferedPayloadSize) {
+    return {};
+  }
+  QBuffer buffer;
+  buffer.setData(QByteArray::fromRawData(data.data(), data.size()));
+  buffer.open(QIODevice::ReadOnly);
+  const auto files = unpack(buffer, buffer.size());
   if (files.empty()) {
     return {};
   }
@@ -273,17 +340,9 @@ QList<QString> ClipboardFiles::materialize(std::string_view data)
   if (!transfer.isValid()) {
     return {};
   }
-  QList<QString> paths;
-  for (const auto &entry : files) {
-    const auto folder = QString::number(paths.size());
-    if (!QDir(transfer.path()).mkdir(folder)) {
-      return {};
-    }
-    const QDir parent(transfer.filePath(folder));
-    if (!writeEntry(entry, parent)) {
-      return {};
-    }
-    paths.push_back(parent.filePath(entry.name));
+  auto paths = writeEntries(buffer, files, QDir(transfer.path()));
+  if (paths.empty()) {
+    return {};
   }
   transfer.setAutoRemove(false);
   recentDirectories.push_back(transfer.path());

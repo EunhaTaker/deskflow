@@ -144,6 +144,7 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
             }
           }
         }
+        dst->setLocalFilePaths(src->localFilePaths());
         success = true;
       }
       dst->close();

@@ -11,6 +11,7 @@
 #include "deskflow/ProtocolTypes.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 
 constexpr static auto s_clipboardChunkMetaSize = 7;
@@ -25,6 +26,7 @@ struct ClipboardChunkAssemblyState
   uint32_t sequence = 0;
   size_t expectedSize = 0;
   bool active = false;
+  bool discarding = false;
 };
 
 class ClipboardChunk : public Chunk
@@ -38,7 +40,7 @@ public:
 
   static TransferState assemble(
       deskflow::IStream *stream, std::string &dataCached, ClipboardID &id, uint32_t &sequence,
-      ClipboardChunkAssemblyState &state, size_t maxDataSize
+      ClipboardChunkAssemblyState &state, size_t maxDataSize, std::optional<size_t> maxPasteSize = std::nullopt
   );
 
   static void send(deskflow::IStream *stream, const ClipboardChunk &clipboardChunk);

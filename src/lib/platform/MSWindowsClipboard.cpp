@@ -10,6 +10,7 @@
 
 #include "base/Log.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardMedia.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboardFiles.h"
@@ -69,6 +70,7 @@ public:
     m_offer = offer;
     m_endpoint = endpoint;
     m_content.reset();
+    m_fileStorage.reset();
     clipboard.add(Format::Text, text);
     clipboard.add(Format::HTML, html);
     clipboard.advertise(offer);
@@ -90,6 +92,7 @@ private:
       owner->m_offer = {};
       owner->m_endpoint.reset();
       owner->m_content.reset();
+      owner->m_fileStorage.reset();
       return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -102,12 +105,26 @@ private:
       return;
     }
     if (!m_content) {
-      auto data = m_endpoint->fetch(m_offer.token);
-      if (data.empty()) {
+      const auto media = m_endpoint->fetch(m_offer.token);
+      if (!media) {
         return;
       }
       m_content = std::make_unique<Clipboard>();
-      m_content->unmarshall(data, 0);
+      if (!media->images.empty()) {
+        m_content->unmarshall(media->images, 0);
+      }
+      m_content->setLocalFilePaths(media->paths);
+      m_fileStorage = media->directory;
+    }
+    if (nativeFormat == CF_HDROP) {
+      if (auto *data = MSWindowsClipboardFiles::handleFromPaths(m_content->localFilePaths())) {
+        if (SetClipboardData(CF_HDROP, data)) {
+          retainClipboardFiles(m_fileStorage);
+        } else {
+          GlobalFree(data);
+        }
+      }
+      return;
     }
     MSWindowsClipboard clipboard(m_window);
     clipboard.render(nativeFormat, *m_content);
@@ -116,6 +133,7 @@ private:
   HWND m_window = nullptr;
   ClipboardOffer m_offer;
   std::shared_ptr<ClipboardPasteEndpoint> m_endpoint;
+  std::shared_ptr<const QTemporaryDir> m_fileStorage;
   std::unique_ptr<Clipboard> m_content;
 };
 
@@ -208,6 +226,9 @@ bool MSWindowsClipboard::ownsOffer()
 
 void MSWindowsClipboard::advertise(ClipboardOffer offer) const
 {
+  if (offer.has(Format::Files)) {
+    SetClipboardData(CF_HDROP, nullptr);
+  }
   for (const auto *converter : m_converters) {
     const UINT nativeFormat = converter->getWin32Format();
     if (nativeFormat != 0 && offer.has(converter->getFormat())) {
@@ -235,10 +256,10 @@ void MSWindowsClipboard::render(UINT nativeFormat, const Clipboard &content) con
 // MSWindowsClipboard
 //
 
-MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence, qsizetype fileLimit)
+MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence, bool readFilePaths)
     : m_window(window),
       m_expectedSequence(expectedSequence),
-      m_fileLimit(fileLimit),
+      m_readFilePaths(readFilePaths),
       m_time(0),
       m_facade(new MSWindowsClipboardFacade()),
       m_deleteFacade(true)
@@ -258,7 +279,6 @@ MSWindowsClipboard::MSWindowsClipboard(HWND window, std::optional<DWORD> expecte
   m_converters.push_back(new WindowsImageConverter(L"WebP", Format::WebP));
   m_converters.push_back(new WindowsImageConverter(L"image/webp", Format::WebP));
   m_converters.push_back(new WindowsImageConverter(L"image/svg+xml", Format::SVG));
-  m_converters.push_back(new MSWindowsClipboardFiles(fileLimit));
 }
 
 MSWindowsClipboard::~MSWindowsClipboard()
@@ -401,9 +421,6 @@ std::pair<DWORD, DWORD> MSWindowsClipboard::sequenceRange() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
-  if (format == Format::Files && m_fileLimit <= 0) {
-    return false;
-  }
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
@@ -417,9 +434,6 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
-  if (format == Format::Files && m_fileLimit <= 0) {
-    return {};
-  }
   for (const auto *converter : m_converters) {
     const auto nativeFormat = converter->getWin32Format();
     if (converter->getFormat() != format || !IsClipboardFormatAvailable(nativeFormat)) {
@@ -433,6 +447,14 @@ std::string MSWindowsClipboard::get(Format format) const
     }
   }
   return {};
+}
+
+QList<QString> MSWindowsClipboard::localFilePaths() const
+{
+  if (!m_readFilePaths || !IsClipboardFormatAvailable(CF_HDROP)) {
+    return {};
+  }
+  return MSWindowsClipboardFiles::pathsFromHandle(GetClipboardData(CF_HDROP));
 }
 
 void MSWindowsClipboard::clearConverters()

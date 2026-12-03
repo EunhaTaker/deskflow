@@ -16,6 +16,7 @@
 #include "net/SocketException.h"
 #include "server/Server.h"
 
+#include <algorithm>
 #include <assert.h>
 #include <cstdlib>
 #include <istream>
@@ -445,6 +446,20 @@ bool Config::operator==(const Config &x) const
 void Config::read(ConfigReadContext &context)
 {
   Config tmp(m_events);
+  const auto clipboardLimitKiB = [](const QString &key, int maximum) {
+    return std::clamp(Settings::value(key).toInt(), 0, maximum) * 1024;
+  };
+  tmp.addOption("", kOptionClipboardSharing, Settings::value(Settings::Server::EnableClipboard).toBool());
+  tmp.addOption("", kOptionClipboardSharingSize, Settings::value(Settings::Server::ClipboardSize).toUInt() * 1024);
+  tmp.addOption(
+      "", kOptionClipboardImageSize,
+      clipboardLimitKiB(Settings::Server::ClipboardImageSize, Settings::Server::MaxClipboardImageSizeMiB)
+  );
+  tmp.addOption(
+      "", kOptionClipboardFileSize,
+      clipboardLimitKiB(Settings::Server::ClipboardFileSize, Settings::Server::MaxClipboardFileSizeMiB)
+  );
+
   const auto computers = Settings::knownComputers();
   for (const auto &computer : computers) {
     if (computer.isEmpty())
@@ -552,8 +567,6 @@ void Config::readSectionOptions(ConfigReadContext &s)
   addOption("", kOptionDisableLockToComputer, Settings::value(Settings::Server::DisableLockToComputer).toBool());
   addOption("", kOptionRelativeMouseMoves, Settings::value(Settings::Server::RelativeMouseMoves).toBool());
   addOption("", kOptionWin32KeepForeground, Settings::value(Settings::Server::Win32KeepForeground).toBool());
-  addOption("", kOptionClipboardSharing, Settings::value(Settings::Server::EnableClipboard).toBool());
-  addOption("", kOptionClipboardSharingSize, Settings::value(Settings::Server::ClipboardSize).toUInt() * 1024);
 
   if (const auto address = Settings::value(Settings::Core::Interface).toString(); !address.isEmpty()) {
     m_deskflowAddress = NetworkAddress(address.toStdString(), Settings::value(Settings::Core::Port).toInt());

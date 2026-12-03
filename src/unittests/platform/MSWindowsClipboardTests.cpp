@@ -10,14 +10,15 @@
 
 #include "arch/Arch.h"
 #include "base/EventQueue.h"
-#include "common/ClipboardFiles.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardMedia.h"
 #include "platform/IMSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFiles.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QProcess>
 #include <QScopeGuard>
@@ -274,23 +275,26 @@ void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt()
   auto endpoint = std::make_shared<ClipboardPasteEndpoint>(&events, this);
 
   const std::string expected = "deferred media bytes";
-  const QTemporaryDir directory;
-  std::string payload = expected;
+  auto media = std::make_shared<ClipboardMediaContents>();
+  Clipboard clipboard;
   if (files) {
-    QVERIFY(directory.isValid());
-    QFile file(directory.filePath(QStringLiteral("sample.txt")));
+    auto directory = std::make_shared<QTemporaryDir>();
+    QVERIFY(directory->isValid());
+    QFile file(directory->filePath(QStringLiteral("sample.txt")));
     QVERIFY(file.open(QIODevice::WriteOnly));
     QCOMPARE(file.write(expected.data(), expected.size()), expected.size());
     file.close();
-    payload = ClipboardFiles::pack({file.fileName()}, 1024);
-    QVERIFY(!payload.empty());
+    media->paths = {file.fileName()};
+    media->directory = std::move(directory);
+    clipboard.setLocalFilePaths(media->paths);
+  } else {
+    clipboard.open(0);
+    clipboard.add(IClipboard::Format::PNG, expected);
+    clipboard.close();
+    media->images = clipboard.marshall();
   }
-  Clipboard clipboard;
-  clipboard.open(0);
-  clipboard.add(files ? IClipboard::Format::Files : IClipboard::Format::PNG, payload);
-  clipboard.close();
   ClipboardPasteStore store;
-  store.offer(clipboard, kClipboardClipboard, 1024);
+  store.offer(clipboard, kClipboardClipboard, ClipboardLimits{1024, 1024, 1024});
   const auto offer = ClipboardOffer::read(&clipboard);
   QVERIFY(offer.token != 0);
 
@@ -298,7 +302,7 @@ void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt()
   events.addHandler(EventTypes::ClipboardPasteRequested, this, [&](const Event &event) {
     const auto &request = static_cast<ClipboardPasteEvent *>(event.getDataObject())->request;
     ++requests;
-    request->complete(store.get(request->token()));
+    request->complete(request->token() == offer.token ? media : nullptr);
   });
   std::thread core([&] { events.loop(); });
   const auto stop = qScopeGuard([&] {
@@ -321,6 +325,17 @@ void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt()
   QVERIFY2(reader.exitCode() == 0, reader.readAllStandardError().constData());
   QCOMPARE(requests.load(), 1);
   QCOMPARE(reader.readAllStandardOutput().toStdString(), expected);
+
+  if (files) {
+    const auto path = media->paths.front();
+    media.reset();
+    MSWindowsClipboard replacement(m_window);
+    QVERIFY(replacement.open(0));
+    const bool emptied = replacement.empty();
+    replacement.close();
+    QVERIFY(emptied);
+    QVERIFY(QFileInfo::exists(path));
+  }
 }
 
 int main(int argc, char **argv)

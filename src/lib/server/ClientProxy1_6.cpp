@@ -10,6 +10,8 @@
 #include "deskflow/ClipboardChunk.h"
 #include "deskflow/ProtocolUtil.h"
 #include "io/IStream.h"
+#include "io/StreamFilter.h"
+#include "net/SecureSocket.h"
 #include "server/Server.h"
 
 #include <cstring>
@@ -33,6 +35,9 @@ void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
     // this clipboard is now clean
     m_clipboard[id].m_dirty = false;
     Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
+    if (!supportsClipboardMedia()) {
+      m_clipboard[id].m_clipboard.take(IClipboard::Format::Offer);
+    }
 
     std::string data = m_clipboard[id].m_clipboard.marshall();
 
@@ -44,25 +49,36 @@ void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
 
 bool ClientProxy1_6::parseMessage(const uint8_t *code)
 {
-  if (memcmp(code, kMsgClipboardRequest, 4) != 0) {
+  if (!m_clipboardMediaEnabled || memcmp(code, kMsgMediaPasteRequest, 4) != 0) {
     return ClientProxy1_5::parseMessage(code);
   }
-  uint32_t token;
-  if (!ProtocolUtil::readf(getStream(), kMsgClipboardRequest + 4, &token)) {
+  uint32_t token, request;
+  if (!ProtocolUtil::readf(getStream(), kMsgMediaPasteRequest + 4, &token, &request)) {
     return false;
   }
-  m_server->requestClipboardPaste(this, token);
+  m_server->requestClipboardPaste(this, token, request);
   return true;
 }
 
-void ClientProxy1_6::requestClipboardPaste(uint32_t token)
+void ClientProxy1_6::enableClipboardMedia()
 {
-  ProtocolUtil::writef(getStream(), kMsgClipboardRequest, token);
+  const auto *filter = dynamic_cast<StreamFilter *>(getStream());
+  m_clipboardMediaEnabled = filter && dynamic_cast<SecureSocket *>(filter->getStream());
 }
 
-void ClientProxy1_6::sendClipboardPaste(uint32_t token, std::string data)
+bool ClientProxy1_6::supportsClipboardMedia() const
 {
-  m_clipboardSender.sendClipboard(std::move(data), kClipboardPaste, token);
+  return m_clipboardMediaEnabled;
+}
+
+void ClientProxy1_6::requestClipboardUpload(uint32_t token, uint16_t port, const std::string &ticket)
+{
+  ProtocolUtil::writef(getStream(), kMsgMediaUpload, token, port, &ticket);
+}
+
+void ClientProxy1_6::sendClipboardDownload(uint32_t token, uint32_t request, uint16_t port, const std::string &ticket)
+{
+  ProtocolUtil::writef(getStream(), kMsgMediaDownload, token, request, port, &ticket);
 }
 
 bool ClientProxy1_6::recvClipboard()
@@ -71,17 +87,18 @@ bool ClientProxy1_6::recvClipboard()
   ClipboardID id;
   uint32_t seq;
 
+  const auto &limits = m_server->clipboardLimits();
   auto r = ClipboardChunk::assemble(
-      getStream(), m_clipboardDataCached, id, seq, m_clipboardChunkState, m_server->getMaximumClipboardSizeBytes()
+      getStream(), m_clipboardDataCached, id, seq, m_clipboardChunkState, limits.clipboardWireLimit(),
+      0
   );
 
   if (r == TransferState::Started) {
     size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
     LOG_DEBUG("receiving clipboard %d size=%zu", id, size);
   } else if (r == TransferState::Finished) {
-    if (id == kClipboardPaste) {
-      m_server->receiveClipboardPaste(this, seq, std::exchange(m_clipboardDataCached, {}));
-      return true;
+    if (id >= kClipboardEnd) {
+      return false;
     }
     LOG(
         (CLOG_DEBUG "received client \"%s\" clipboard %d seqnum=%d, size=%zu", getName().c_str(), id, seq,

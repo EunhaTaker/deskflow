@@ -27,7 +27,7 @@ class IMSWindowsClipboardFacade;
 class MSWindowsClipboard : public IClipboard
 {
 public:
-  MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence = std::nullopt, qsizetype fileLimit = 0);
+  MSWindowsClipboard(HWND window, std::optional<DWORD> expectedSequence = std::nullopt, bool readFilePaths = false);
   MSWindowsClipboard(HWND window, IMSWindowsClipboardFacade &facade);
   ~MSWindowsClipboard() override;
 
@@ -58,6 +58,7 @@ public:
   std::pair<DWORD, DWORD> sequenceRange() const;
   bool has(Format) const override;
   std::string get(Format) const override;
+  QList<QString> localFilePaths() const override;
 
   void setFacade(IMSWindowsClipboardFacade &facade);
   static void installOffer(const IClipboard *, ClipboardOffer, std::shared_ptr<ClipboardPasteEndpoint>);
@@ -79,7 +80,7 @@ private:
 
   HWND m_window;
   const std::optional<DWORD> m_expectedSequence;
-  const qsizetype m_fileLimit;
+  const bool m_readFilePaths;
   mutable std::mutex m_mutex;
   mutable Time m_time;
   mutable std::pair<DWORD, DWORD> m_sequenceRange{};

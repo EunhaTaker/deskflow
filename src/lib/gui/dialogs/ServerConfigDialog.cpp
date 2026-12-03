@@ -36,6 +36,8 @@ ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config)
       m_buttonBox{new SettingsDialogButtonBox(this)}
 {
   ui->setupUi(this);
+  ui->sbClipboardImageSizeLimit->setMaximum(Settings::Server::MaxClipboardImageSizeMiB);
+  ui->sbClipboardFileSizeLimit->setMaximum(Settings::Server::MaxClipboardFileSizeMiB);
   ui->tabWidget->setCurrentIndex(0);
   layout()->addWidget(m_buttonBox);
 
@@ -80,6 +82,8 @@ void ServerConfigDialog::save()
   Settings::setValue(Settings::Server::Protocol, networkProtocolToOption(m_protocol));
   Settings::setValue(Settings::Server::EnableClipboard, m_enableClipboard);
   Settings::setValue(Settings::Server::ClipboardSize, m_clipboardSize);
+  Settings::setValue(Settings::Server::ClipboardImageSize, ui->sbClipboardImageSizeLimit->value());
+  Settings::setValue(Settings::Server::ClipboardFileSize, ui->sbClipboardFileSizeLimit->value());
   Settings::setValue(Settings::Server::EnableHeartbeat, m_enableHeartbeat);
   Settings::setValue(Settings::Server::Heartbeat, m_heartbeatRate);
   Settings::setValue(Settings::Server::EnableSwitchDelay, m_enableSwitchDelay);
@@ -239,13 +243,7 @@ void ServerConfigDialog::toggleClipboard(bool enabled)
     return;
 
   m_enableClipboard = enabled;
-
-  ui->sbClipboardSizeLimit->setEnabled(enabled);
-  if (enabled && !ui->sbClipboardSizeLimit->value()) {
-    m_clipboardSize = Settings::defaultValue(Settings::Server::ClipboardSize).toUInt();
-    ui->sbClipboardSizeLimit->setValue(m_clipboardSize ? m_clipboardSize : 1);
-  }
-  setButtonBoxEnabledButtons();
+  updateControls();
 }
 
 void ServerConfigDialog::setClipboardLimit(int limit)
@@ -400,6 +398,8 @@ void ServerConfigDialog::loadFromConfig()
   m_disableLockToComputer = Settings::value(Settings::Server::DisableLockToComputer).toBool();
   m_enableClipboard = Settings::value(Settings::Server::EnableClipboard).toBool();
   m_clipboardSize = Settings::value(Settings::Server::ClipboardSize).toUInt();
+  ui->sbClipboardImageSizeLimit->setValue(Settings::value(Settings::Server::ClipboardImageSize).toInt());
+  ui->sbClipboardFileSizeLimit->setValue(Settings::value(Settings::Server::ClipboardFileSize).toInt());
 
   ui->lineConfigFile->setText(serverConfig().configFile());
   ui->groupExternalConfig->setChecked(serverConfig().useExternalConfig());
@@ -459,7 +459,6 @@ void ServerConfigDialog::refreshControls()
   ui->cbDefaultLockToComputerState->setChecked(m_defaultLockToComputerState);
   ui->cbDisableLockToComputer->setChecked(m_disableLockToComputer);
   ui->cbEnableClipboard->setChecked(m_enableClipboard);
-  ui->sbClipboardSizeLimit->setEnabled(m_enableClipboard);
   ui->sbClipboardSizeLimit->setValue(m_clipboardSize);
 }
 
@@ -511,6 +510,10 @@ void ServerConfigDialog::initConnections() const
       &ServerConfigDialog::setClipboardLimit
   );
   connect(
+      ui->sbClipboardImageSizeLimit, &QSpinBox::valueChanged, this, &ServerConfigDialog::setButtonBoxEnabledButtons
+  );
+  connect(ui->sbClipboardFileSizeLimit, &QSpinBox::valueChanged, this, &ServerConfigDialog::setButtonBoxEnabledButtons);
+  connect(
       ui->cbDefaultLockToComputerState, &QCheckBox::toggled, this, &ServerConfigDialog::toggleDefaultLockToComputerState
   );
   connect(ui->cbDisableLockToComputer, &QCheckBox::toggled, this, &ServerConfigDialog::toggleLockToComputer);
@@ -527,7 +530,10 @@ void ServerConfigDialog::updateControls() const
   ui->cbDefaultLockToComputerState->setEnabled(writable);
   ui->cbDisableLockToComputer->setEnabled(writable);
   ui->cbEnableClipboard->setEnabled(writable);
-  ui->sbClipboardSizeLimit->setEnabled(writable);
+  const bool clipboardLimitsEditable = writable && m_enableClipboard;
+  ui->sbClipboardSizeLimit->setEnabled(clipboardLimitsEditable);
+  ui->sbClipboardImageSizeLimit->setEnabled(clipboardLimitsEditable);
+  ui->sbClipboardFileSizeLimit->setEnabled(clipboardLimitsEditable);
   ui->rbProtocolBarrier->setEnabled(writable);
   ui->rbProtocolSynergy->setEnabled(writable);
   ui->cbHeartbeat->setEnabled(writable);
@@ -556,6 +562,8 @@ void ServerConfigDialog::restoreFromDefaults()
   m_disableLockToComputer = Settings::defaultValue(Settings::Server::DisableLockToComputer).toBool();
   m_enableClipboard = Settings::defaultValue(Settings::Server::EnableClipboard).toBool();
   m_clipboardSize = Settings::defaultValue(Settings::Server::ClipboardSize).toUInt();
+  ui->sbClipboardImageSizeLimit->setValue(Settings::defaultValue(Settings::Server::ClipboardImageSize).toInt());
+  ui->sbClipboardFileSizeLimit->setValue(Settings::defaultValue(Settings::Server::ClipboardFileSize).toInt());
 
   ui->groupExternalConfig->setChecked(Settings::defaultValue(Settings::Server::ExternalConfig).toBool());
   ui->lineConfigFile->setText(Settings::defaultValue(Settings::Server::ExternalConfigFile).toString());
@@ -597,6 +605,8 @@ bool ServerConfigDialog::isGeneralConfigModified() const
          m_protocol != Settings::networkProtocol() ||
          m_enableClipboard != Settings::value(Settings::Server::EnableClipboard).toBool() ||
          m_clipboardSize != Settings::value(Settings::Server::ClipboardSize).toUInt() ||
+         ui->sbClipboardImageSizeLimit->value() != Settings::value(Settings::Server::ClipboardImageSize).toInt() ||
+         ui->sbClipboardFileSizeLimit->value() != Settings::value(Settings::Server::ClipboardFileSize).toInt() ||
          m_enableHeartbeat != Settings::value(Settings::Server::EnableHeartbeat).toBool() ||
          m_heartbeatRate != Settings::value(Settings::Server::Heartbeat).toInt() ||
          m_enableSwitchDelay != Settings::value(Settings::Server::EnableSwitchDelay).toBool() ||
@@ -616,6 +626,9 @@ bool ServerConfigDialog::isGeneralConfigDefault() const
          m_protocol == networkProtocolFromString(Settings::defaultValue(Settings::Server::Protocol).toString()) &&
          m_enableClipboard == Settings::defaultValue(Settings::Server::EnableClipboard).toBool() &&
          m_clipboardSize == Settings::defaultValue(Settings::Server::ClipboardSize).toUInt() &&
+         ui->sbClipboardImageSizeLimit->value() ==
+             Settings::defaultValue(Settings::Server::ClipboardImageSize).toInt() &&
+         ui->sbClipboardFileSizeLimit->value() == Settings::defaultValue(Settings::Server::ClipboardFileSize).toInt() &&
          m_enableHeartbeat == Settings::defaultValue(Settings::Server::EnableHeartbeat).toBool() &&
          m_heartbeatRate == Settings::defaultValue(Settings::Server::Heartbeat).toInt() &&
          m_enableSwitchDelay == Settings::defaultValue(Settings::Server::EnableSwitchDelay).toBool() &&
