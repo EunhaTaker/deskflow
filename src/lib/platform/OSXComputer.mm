@@ -39,9 +39,12 @@
 #include <AppKit/NSEvent.h>
 #include <AppKit/NSPasteboard.h>
 #include <AppKit/NSPasteboardItem.h>
+#include <AppKit/NSRunningApplication.h>
+#include <AppKit/NSWorkspace.h>
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
 #include <QCoreApplication>
+#include <QThreadPool>
 #include <algorithm>
 #include <atomic>
 #include <dispatch/dispatch.h>
@@ -52,9 +55,31 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
+struct OSXClipboardOffer
+{
+  ClipboardOffer offer;
+  std::shared_ptr<ClipboardPasteEndpoint> endpoint;
+  std::string text;
+  std::string html;
+  std::atomic<bool> superseded{false};
+  std::atomic<bool> materialized{false};
+  // Only the application thread accesses these two fields.
+  NSInteger changeCount = -1;
+  bool fetching = false;
+};
+
 namespace {
 using ClipboardFormat = IClipboard::Format;
 std::atomic<NSInteger> offeredPasteboardChange{-1};
+constexpr int64_t pasteReplayMarker = 0x4465736b50617374;
+
+struct PasteShortcut
+{
+  CGKeyCode key;
+  CGEventFlags flags;
+  pid_t target = 0;
+  bool forwarded = false;
+};
 
 NSString *pasteboardType(ClipboardFormat format)
 {
@@ -67,132 +92,161 @@ NSString *pasteboardType(ClipboardFormat format)
   case TIFF: return @"public.tiff";
   case WebP: return @"org.webmproject.webp";
   case SVG: return @"public.svg-image";
-  case Files: return @"public.file-url";
   default: return nil;
   }
 }
 
-struct MacClipboardOffer
-{
-  ClipboardOffer offer;
-  std::shared_ptr<ClipboardPasteEndpoint> endpoint;
-  std::shared_ptr<const QTemporaryDir> fileStorage;
-  std::unique_ptr<Clipboard> content;
-};
-}
-
-@interface DeskflowPasteboardProvider : NSObject <NSPasteboardItemDataProvider> {
-@public
-  std::shared_ptr<MacClipboardOffer> m_offer;
-  qsizetype m_index;
-}
-@end
-
-@implementation DeskflowPasteboardProvider
-- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type
-{
-  if (!m_offer->content) {
-    const auto media = m_offer->endpoint->fetch(m_offer->offer.token);
-    if (!media) {
-      return;
-    }
-    m_offer->content = std::make_unique<Clipboard>();
-    if (!media->images.empty()) {
-      m_offer->content->unmarshall(media->images, 0);
-    }
-    m_offer->content->setLocalFilePaths(media->paths);
-    m_offer->fileStorage = media->directory;
-  }
-  auto &content = *m_offer->content;
-  for (int f = static_cast<int>(ClipboardFormat::Bitmap); f <= static_cast<int>(ClipboardFormat::Files); ++f) {
-    const auto format = static_cast<ClipboardFormat>(f);
-    if (![type isEqualToString:pasteboardType(format)] || !m_offer->offer.has(format)) {
-      continue;
-    }
-    std::string data;
-    if (format == ClipboardFormat::Files) {
-      const auto paths = content.localFilePaths();
-      if (m_index >= paths.size()) {
-        return;
-      }
-      data = OSXClipboard::encodeFileUrl(paths.at(m_index)).toStdString();
-    } else {
-      content.open(0);
-      data = content.get(format);
-      content.close();
-      if (format == ClipboardFormat::Bitmap) {
-        data = OSXClipboardBMPConverter().fromIClipboard(data);
-      }
-    }
-    if (!data.empty() && [item setData:[NSData dataWithBytes:data.data() length:data.size()] forType:type] &&
-        format == ClipboardFormat::Files) {
-      retainClipboardFiles(m_offer->fileStorage);
-    }
-    return;
-  }
-}
-@end
-
-namespace {
 bool ownsPasteboardOffer()
 {
   return offeredPasteboardChange.load() == [NSPasteboard generalPasteboard].changeCount;
 }
 
-void installPasteboardOffer(const IClipboard *source, ClipboardOffer offer,
-                            const std::shared_ptr<ClipboardPasteEndpoint> &endpoint)
+void setPasteboardData(NSPasteboardItem *item, NSPasteboardType type, std::string_view data)
 {
-  if (!source->open(source->getTime())) {
-    return;
+  if (!data.empty()) {
+    [item setData:[NSData dataWithBytes:data.data() length:data.size()] forType:type];
   }
-  auto text = source->get(ClipboardFormat::Text);
-  auto html = source->get(ClipboardFormat::HTML);
-  source->close();
-  const auto expected = [NSPasteboard generalPasteboard].changeCount;
-  QMetaObject::invokeMethod(QCoreApplication::instance(), [expected, offer, endpoint, text = std::move(text),
-                                                         html = std::move(html)] {
-    NSPasteboard *board = [NSPasteboard generalPasteboard];
-    if (!endpoint->active() || (board.changeCount != expected && !ownsPasteboardOffer())) {
-      return;
+}
+
+bool publishPasteboardOffer(
+    OSXClipboardOffer &state, NSInteger expectedChangeCount, const ClipboardMediaContents *media = nullptr
+)
+{
+  Clipboard images;
+  if (media && !media->images.empty()) {
+    images.unmarshall(media->images, 0);
+  }
+  NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray array];
+  const auto count = media ? std::max<qsizetype>(1, media->paths.size()) : 1;
+  for (qsizetype index = 0; index < count; ++index) {
+    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+    if (index == 0) {
+      // An inert flavor replaces stale local data even when the offer has no text.
+      [item setData:[NSData data] forType:@"org.deskflow.clipboard-media"];
+      setPasteboardData(item, NSPasteboardTypeString, state.text);
+      setPasteboardData(item, NSPasteboardTypeHTML, state.html);
+      images.open(0);
+      for (int f = static_cast<int>(ClipboardFormat::Bitmap); f <= static_cast<int>(ClipboardFormat::SVG); ++f) {
+        const auto format = static_cast<ClipboardFormat>(f);
+        auto data = images.get(format);
+        if (format == ClipboardFormat::Bitmap && !data.empty()) {
+          data = OSXClipboardBMPConverter().fromIClipboard(data);
+        }
+        setPasteboardData(item, pasteboardType(format), data);
+      }
+      images.close();
     }
-    auto state = std::make_shared<MacClipboardOffer>(MacClipboardOffer{offer, endpoint, {}, {}});
-    NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray array];
-    const qsizetype itemCount = std::max<qsizetype>(1, offer.fileCount);
-    for (qsizetype index = 0; index < itemCount; ++index) {
-      NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
-      NSMutableArray<NSPasteboardType> *types = [NSMutableArray array];
-      if (index == 0) {
-        for (int f = static_cast<int>(ClipboardFormat::Bitmap); f <= static_cast<int>(ClipboardFormat::SVG); ++f) {
-          const auto format = static_cast<ClipboardFormat>(f);
-          if (offer.has(format)) {
-            [types addObject:pasteboardType(format)];
-          }
-        }
-        if (!text.empty()) {
-          [item setData:[NSData dataWithBytes:text.data() length:text.size()] forType:NSPasteboardTypeString];
-        }
-        if (!html.empty()) {
-          [item setData:[NSData dataWithBytes:html.data() length:html.size()] forType:NSPasteboardTypeHTML];
-        }
-      }
-      if (offer.fileCount != 0) {
-        [types addObject:NSPasteboardTypeFileURL];
-      }
-      DeskflowPasteboardProvider *provider = [[DeskflowPasteboardProvider alloc] init];
-      provider->m_offer = state;
-      provider->m_index = index;
-      [item setDataProvider:provider forTypes:types];
-      [items addObject:item];
+    if (media && index < media->paths.size()) {
+      const auto url = OSXClipboard::encodeFileUrl(media->paths.at(index));
+      setPasteboardData(item, NSPasteboardTypeFileURL, std::string_view(url.constData(), url.size()));
+    }
+    [items addObject:item];
 #if !__has_feature(objc_arc)
-      [provider release];
-      [item release];
+    [item release];
 #endif
+  }
+
+  NSPasteboard *board = [NSPasteboard generalPasteboard];
+  if (state.superseded || board.changeCount != expectedChangeCount) {
+    return false;
+  }
+  [board clearContents];
+  if (![board writeObjects:items]) {
+    return false;
+  }
+  state.changeCount = board.changeCount;
+  offeredPasteboardChange = state.changeCount;
+  if (media && media->directory) {
+    QThreadPool::globalInstance()->start([directory = media->directory] { retainClipboardFiles(directory); });
+  }
+  return true;
+}
+
+void installPasteboardOffer(const std::shared_ptr<OSXClipboardOffer> &state)
+{
+  const auto expected = [NSPasteboard generalPasteboard].changeCount;
+  QMetaObject::invokeMethod(
+      QCoreApplication::instance(),
+      [expected, state] {
+        NSPasteboard *board = [NSPasteboard generalPasteboard];
+        if (state->superseded || !state->endpoint->active() ||
+            (board.changeCount != expected && !ownsPasteboardOffer())) {
+          return;
+        }
+        publishPasteboardOffer(*state, board.changeCount);
+      },
+      Qt::QueuedConnection
+  );
+}
+
+pid_t frontmostProcess()
+{
+  return [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier;
+}
+
+void replayPasteShortcut(const PasteShortcut &shortcut)
+{
+  for (const bool down : {true, false}) {
+    if (auto event = CGEventCreateKeyboardEvent(nullptr, shortcut.key, down)) {
+      CGEventSetFlags(event, shortcut.flags);
+      CGEventSetIntegerValueField(event, kCGEventSourceUserData, pasteReplayMarker);
+      if (shortcut.forwarded) {
+        constexpr UniChar character = u'v';
+        CGEventKeyboardSetUnicodeString(event, 1, &character);
+      }
+      CGEventPostToPid(shortcut.target, event);
+      CFRelease(event);
     }
-    [board clearContents];
-    if ([board writeObjects:items]) {
-      offeredPasteboardChange = board.changeCount;
-    }
-  }, Qt::QueuedConnection);
+  }
+}
+
+void requestPaste(const std::shared_ptr<OSXClipboardOffer> &state, PasteShortcut shortcut)
+{
+  QMetaObject::invokeMethod(
+      QCoreApplication::instance(),
+      [state, shortcut]() mutable {
+        const auto frontmost = frontmostProcess();
+        if (shortcut.target <= 0) {
+          shortcut.target = frontmost;
+        }
+        if (shortcut.target <= 0 || shortcut.target != frontmost || state->superseded || !state->endpoint->active()) {
+          return;
+        }
+        if (state->materialized || state->changeCount != [NSPasteboard generalPasteboard].changeCount) {
+          replayPasteShortcut(shortcut);
+          return;
+        }
+        if (state->fetching) {
+          return;
+        }
+        state->fetching = true;
+        state->endpoint->request(state->offer.token, [state, shortcut](auto media) {
+          QMetaObject::invokeMethod(
+              QCoreApplication::instance(),
+              [state, shortcut, media = std::move(media)] {
+                state->fetching = false;
+                if (state->superseded || !state->endpoint->active() ||
+                    state->changeCount != [NSPasteboard generalPasteboard].changeCount ||
+                    shortcut.target != frontmostProcess()) {
+                  return;
+                }
+                if (media) {
+                  if (publishPasteboardOffer(*state, state->changeCount, media.get())) {
+                    state->materialized = true;
+                    if (shortcut.target == frontmostProcess()) {
+                      replayPasteShortcut(shortcut);
+                    }
+                  }
+                } else if (!state->text.empty() || !state->html.empty()) {
+                  replayPasteShortcut(shortcut);
+                }
+              },
+              Qt::QueuedConnection
+          );
+        });
+      },
+      Qt::QueuedConnection
+  );
 }
 }
 
@@ -946,11 +1000,12 @@ void OSXComputer::enable()
 
 void OSXComputer::disable()
 {
+  clearClipboardOffer();
   if (m_clipboardPasteEndpoint) {
     m_clipboardPasteEndpoint->close();
     m_clipboardPasteEndpoint.reset();
   }
-  m_hasClipboardOffer = false;
+  m_forwardedPasteButton.reset();
   showCursor();
 
   // FIXME -- stop watching jump zones, stop capturing input
@@ -961,6 +1016,7 @@ void OSXComputer::disable()
   if (m_eventTapThread.joinable()) {
     m_eventTapThread.join();
   }
+  m_localPasteKey.reset();
 
   if (m_eventTapRLSR) {
     CFRelease(m_eventTapRLSR);
@@ -1038,21 +1094,28 @@ void OSXComputer::leave()
 
 bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
-  if (src == nullptr ||
-      (id == kClipboardSelection && (m_hasClipboardOffer || ownsPasteboardOffer() || m_pasteboard.hasFileUrls()))) {
+  if (src == nullptr || (id == kClipboardSelection && (std::atomic_load(&m_clipboardOffer) || ownsPasteboardOffer() ||
+                                                       m_pasteboard.hasFileUrls()))) {
     return true;
   }
 
   const auto offer = ClipboardOffer::read(src);
   if (id == kClipboardClipboard) {
-    m_hasClipboardOffer = offer.token != 0;
-  }
-  if (m_hasClipboardOffer && offer.token != 0) {
-    if (!m_clipboardPasteEndpoint) {
-      m_clipboardPasteEndpoint = std::make_shared<ClipboardPasteEndpoint>(m_events, getEventTarget());
+    clearClipboardOffer();
+    if (offer.token != 0 && src->open(src->getTime())) {
+      if (!m_clipboardPasteEndpoint) {
+        m_clipboardPasteEndpoint = std::make_shared<ClipboardPasteEndpoint>(m_events, getEventTarget());
+      }
+      auto state = std::make_shared<OSXClipboardOffer>();
+      state->offer = offer;
+      state->endpoint = m_clipboardPasteEndpoint;
+      state->text = src->get(ClipboardFormat::Text);
+      state->html = src->get(ClipboardFormat::HTML);
+      src->close();
+      std::atomic_store(&m_clipboardOffer, state);
+      installPasteboardOffer(state);
+      return true;
     }
-    installPasteboardOffer(src, offer, m_clipboardPasteEndpoint);
-    return true;
   }
 
   LOG_DEBUG("setting clipboard");
@@ -1066,6 +1129,13 @@ bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
   return true;
 }
 
+void OSXComputer::clearClipboardOffer()
+{
+  if (const auto state = std::atomic_exchange(&m_clipboardOffer, std::shared_ptr<OSXClipboardOffer>{})) {
+    state->superseded = true;
+  }
+}
+
 void OSXComputer::checkClipboards()
 {
   LOG_VERBOSE("checking clipboard");
@@ -1074,7 +1144,7 @@ void OSXComputer::checkClipboards()
     return;
   }
   if (changed) {
-    m_hasClipboardOffer = false;
+    clearClipboardOffer();
   }
   const ClipboardFilesRevision revision{[NSPasteboard generalPasteboard].changeCount, m_clipboardFileLimit};
   const bool needsFileSnapshot =
@@ -1442,6 +1512,90 @@ bool OSXComputer::onKey(CGEventRef event)
   }
 
   return true;
+}
+
+bool OSXComputer::interceptPasteShortcut(CGEventType type, CGEventRef event)
+{
+  if (type != kCGEventKeyDown && type != kCGEventKeyUp) {
+    return false;
+  }
+  if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == pasteReplayMarker) {
+    return false;
+  }
+
+  const auto key = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
+  if (m_localPasteKey == key) {
+    if (type == kCGEventKeyUp) {
+      m_localPasteKey.reset();
+    }
+    return true;
+  }
+  if (type == kCGEventKeyUp || (m_isPrimary && !m_isOnComputer) ||
+      CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0) {
+    return false;
+  }
+
+  const auto state = std::atomic_load(&m_clipboardOffer);
+  const auto flags = CGEventGetFlags(event);
+  constexpr auto modifiers = kCGEventFlagMaskCommand | kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                             kCGEventFlagMaskAlternate | kCGEventFlagMaskSecondaryFn;
+  if (!state || state->superseded || state->materialized || (flags & modifiers) != kCGEventFlagMaskCommand) {
+    return false;
+  }
+  @autoreleasepool {
+    NSEvent *keyEvent = [NSEvent eventWithCGEvent:event];
+    NSString *characters = keyEvent.characters;
+    if (characters.length == 0) {
+      characters = keyEvent.charactersIgnoringModifiers;
+    }
+    if (![characters isEqualToString:@"v"] && ![characters isEqualToString:@"V"]) {
+      return false;
+    }
+  }
+
+  const auto target = static_cast<pid_t>(CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID));
+  m_localPasteKey = key;
+  requestPaste(state, PasteShortcut{key, flags, target});
+  return true;
+}
+
+void OSXComputer::fakeKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang)
+{
+  if (m_forwardedPasteButton == button) {
+    return;
+  }
+  constexpr auto modifiers =
+      KeyModifierSuper | KeyModifierShift | KeyModifierControl | KeyModifierAlt | KeyModifierMeta | KeyModifierAltGr;
+  if (m_isOnComputer && (id == 'v' || id == 'V') && (mask & modifiers) == KeyModifierSuper) {
+    if (const auto state = std::atomic_load(&m_clipboardOffer); state && !state->superseded && !state->materialized) {
+      m_forwardedPasteButton = button;
+      requestPaste(state, PasteShortcut{kVK_ANSI_V, kCGEventFlagMaskCommand, 0, true});
+      return;
+    }
+  }
+  PlatformComputer::fakeKeyDown(id, mask, button, lang);
+}
+
+bool OSXComputer::fakeKeyRepeat(
+    KeyID id, KeyModifierMask mask, int32_t count, KeyButton button, const std::string &lang
+)
+{
+  return m_forwardedPasteButton == button || PlatformComputer::fakeKeyRepeat(id, mask, count, button, lang);
+}
+
+bool OSXComputer::fakeKeyUp(KeyButton button)
+{
+  if (m_forwardedPasteButton == button) {
+    m_forwardedPasteButton.reset();
+    return true;
+  }
+  return PlatformComputer::fakeKeyUp(button);
+}
+
+void OSXComputer::fakeAllKeysUp()
+{
+  m_forwardedPasteButton.reset();
+  PlatformComputer::fakeAllKeysUp();
 }
 
 void OSXComputer::onMediaKey(CGEventRef event)
@@ -1912,26 +2066,25 @@ bool OSXComputer::HotKeyItem::operator<(const HotKeyItem &x) const
 }
 
 // Quartz event tap support for the secondary display. This makes sure that we
-// will show the cursor if a local event comes in while deskflow has the cursor
-// off the computer.
+// can recognize a paste shortcut from the local keyboard.
 CGEventRef
 OSXComputer::handleCGInputEventSecondary(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon)
 {
-  // this fix is really screwing with the correct show/hide behavior. it
-  // should be tested better before reintroducing.
-  return event;
-
   OSXComputer *computer = (OSXComputer *)refcon;
-  if (computer->m_cursorHidden && type == kCGEventMouseMoved) {
-
-    CGPoint pos = CGEventGetLocation(event);
-    if (pos.x != computer->m_xCenter || pos.y != computer->m_yCenter) {
-
-      LOG_DEBUG("show cursor on secondary, type=%d pos=%d,%d", type, pos.x, pos.y);
-      computer->showCursor();
-    }
+  if (type == kCGEventTapDisabledByTimeout) {
+    computer->restoreEventTap();
   }
-  return event;
+  return computer->interceptPasteShortcut(type, event) ? nullptr : event;
+}
+
+void OSXComputer::restoreEventTap()
+{
+  // The release event may have been missed while the tap was disabled.
+  m_localPasteKey.reset();
+  if (checkAXPermissions()) {
+    CGEventTapEnable(m_eventTapPort, true);
+    LOG_INFO("quartz event tap was disabled by timeout, re-enabling");
+  }
 }
 
 // Quartz event tap support
@@ -1966,15 +2119,15 @@ CGEventRef OSXComputer::handleCGInputEvent(CGEventTapProxy proxy, CGEventType ty
     break;
   case kCGEventKeyDown:
   case kCGEventKeyUp:
+    if (computer->interceptPasteShortcut(type, event)) {
+      return nullptr;
+    }
+    [[fallthrough]];
   case kCGEventFlagsChanged:
     computer->onKey(event);
     break;
   case kCGEventTapDisabledByTimeout:
-    // Re-enable our event-tap if we still have accessibility permissions
-    if (computer->checkAXPermissions()) {
-      CGEventTapEnable(computer->m_eventTapPort, true);
-      LOG_INFO("quartz event tap was disabled by timeout, re-enabling");
-    }
+    computer->restoreEventTap();
     break;
   case kCGEventTapDisabledByUserInput:
     LOG_ERR("quartz event tap was disabled by user input");

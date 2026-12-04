@@ -9,7 +9,9 @@
 #include "base/DirectionTypes.h"
 #include "base/Log.h"
 #include "deskflow/DisplayException.h"
+#include "platform/MSWindowsClipboard.h"
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -25,7 +27,7 @@ static HHOOK g_getMessage = nullptr;
 static HHOOK g_keyboardLL = nullptr;
 static HHOOK g_mouseLL = nullptr;
 static bool g_screenSaver = false;
-static EHookMode g_mode = kHOOK_DISABLE;
+static std::atomic<EHookMode> g_mode = kHOOK_DISABLE;
 static uint32_t g_zoneSides = 0;
 static int32_t g_zoneSize = 0;
 static int32_t g_xComputer = 0;
@@ -475,6 +477,33 @@ static bool keyboardHookHandler(WPARAM wParam, LPARAM lParam)
   return false;
 }
 
+static void observePasteShortcut(const KBDLLHOOKSTRUCT &info)
+{
+  if ((info.flags & (LLKHF_UP | LLKHF_ALTDOWN)) != 0 || (info.vkCode != 'V' && info.vkCode != VK_INSERT)) {
+    return;
+  }
+  const auto isDown = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+  const bool control = isDown(VK_CONTROL);
+  const bool shift = isDown(VK_SHIFT);
+  if (((info.vkCode == 'V' && control && !shift) || (info.vkCode == VK_INSERT && shift && !control)) &&
+      !isDown(VK_MENU) && !isDown(VK_LWIN) && !isDown(VK_RWIN)) {
+    MSWindowsClipboard::notifyPasteShortcut();
+  }
+}
+
+static LRESULT CALLBACK pasteObserver(int code, WPARAM wParam, LPARAM lParam)
+{
+  if (code == HC_ACTION && g_mode != kHOOK_RELAY_EVENTS) {
+    observePasteShortcut(*reinterpret_cast<const KBDLLHOOKSTRUCT *>(lParam));
+  }
+  return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+HHOOK MSWindowsHook::installPasteObserver()
+{
+  return SetWindowsHookExW(WH_KEYBOARD_LL, &pasteObserver, nullptr, 0);
+}
+
 #if !NO_GRAB_KEYBOARD
 static LRESULT CALLBACK keyboardLLHook(int code, WPARAM wParam, LPARAM lParam)
 {
@@ -484,6 +513,7 @@ static LRESULT CALLBACK keyboardLLHook(int code, WPARAM wParam, LPARAM lParam)
 
     bool const injected = info->flags & LLKHF_INJECTED;
     if (!g_isPrimary && injected) {
+      observePasteShortcut(*info);
       return CallNextHookEx(g_keyboardLL, code, wParam, lParam);
     }
 
@@ -506,6 +536,9 @@ static LRESULT CALLBACK keyboardLLHook(int code, WPARAM wParam, LPARAM lParam)
     // handle the message
     if (keyboardHookHandler(wParam, lParam)) {
       return 1;
+    }
+    if (g_mode != kHOOK_RELAY_EVENTS) {
+      observePasteShortcut(*info);
     }
   }
 

@@ -27,6 +27,7 @@ private Q_SLOTS:
   void omitsOversizeBitmapWhenEncodedImageFits();
   void keepsMediaAtSourceUntilRequested();
   void enforcesSeparatePasteLimits();
+  void completesExplicitPasteRequests();
 
 private:
   const std::string kTestString1 = "deskflow rocks";

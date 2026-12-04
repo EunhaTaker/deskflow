@@ -240,7 +240,8 @@ void ClipboardPasteStore::clear()
   m_content.reset();
 }
 
-ClipboardPasteRequest::ClipboardPasteRequest(uint32_t token) : m_token(token), m_id(randomId())
+ClipboardPasteRequest::ClipboardPasteRequest(uint32_t token, ClipboardPasteCompletion completion)
+    : m_token(token), m_id(randomId()), m_completion(std::move(completion))
 {
 }
 
@@ -262,11 +263,21 @@ bool ClipboardPasteRequest::expired() const
 
 void ClipboardPasteRequest::complete(std::shared_ptr<const ClipboardMediaContents> data)
 {
-  const std::scoped_lock lock(m_mutex);
-  if (!m_done) {
+  ClipboardPasteCompletion completion;
+  {
+    const std::scoped_lock lock(m_mutex);
+    if (m_done) {
+      return;
+    }
     m_done = true;
-    m_data = std::move(data);
-    m_ready.notify_one();
+    completion = std::move(m_completion);
+    if (!completion) {
+      m_data = std::move(data);
+    }
+  }
+  m_ready.notify_one();
+  if (completion) {
+    completion(std::move(data));
   }
 }
 
@@ -288,9 +299,14 @@ ClipboardPasteEndpoint::ClipboardPasteEndpoint(IEventQueue *events, void *target
 
 void ClipboardPasteEndpoint::close()
 {
-  const std::scoped_lock lock(m_mutex);
-  m_events = nullptr;
-  if (auto request = m_pending.lock()) {
+  std::shared_ptr<ClipboardPasteRequest> request;
+  {
+    const std::scoped_lock lock(m_mutex);
+    m_events = nullptr;
+    request = m_pending.lock();
+    m_pending.reset();
+  }
+  if (request) {
     request->complete({});
   }
 }
@@ -298,18 +314,34 @@ void ClipboardPasteEndpoint::close()
 std::shared_ptr<const ClipboardMediaContents> ClipboardPasteEndpoint::fetch(uint32_t token)
 {
   auto request = std::make_shared<ClipboardPasteRequest>(token);
+  post(request);
+  return request->wait();
+}
+
+void ClipboardPasteEndpoint::request(uint32_t token, ClipboardPasteCompletion completion)
+{
+  post(std::make_shared<ClipboardPasteRequest>(token, std::move(completion)));
+}
+
+void ClipboardPasteEndpoint::post(const std::shared_ptr<ClipboardPasteRequest> &request)
+{
+  std::shared_ptr<ClipboardPasteRequest> previous;
+  bool queued = false;
   {
     const std::scoped_lock lock(m_mutex);
-    if (m_events == nullptr) {
-      return {};
+    if (m_events) {
+      previous = m_pending.lock();
+      m_pending = request;
+      m_events->addEvent(Event(EventTypes::ClipboardPasteRequested, m_target, new ClipboardPasteEvent(request)));
+      queued = true;
     }
-    if (auto previous = m_pending.lock()) {
-      previous->complete({});
-    }
-    m_pending = request;
-    m_events->addEvent(Event(EventTypes::ClipboardPasteRequested, m_target, new ClipboardPasteEvent(request)));
   }
-  return request->wait();
+  if (previous) {
+    previous->complete({});
+  }
+  if (!queued) {
+    request->complete({});
+  }
 }
 
 bool ClipboardPasteEndpoint::active()

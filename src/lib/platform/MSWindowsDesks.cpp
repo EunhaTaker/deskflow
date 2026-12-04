@@ -649,12 +649,14 @@ void MSWindowsDesks::deskLeave(Desk *desk, HKL keyLayout)
 void MSWindowsDesks::deskThread(const void *vdesk)
 {
   MSG msg;
+  HHOOK pasteObserver = nullptr;
 
   // use given desktop for this thread
   Desk *desk = const_cast<Desk *>(static_cast<const Desk *>(vdesk));
   desk->m_threadID = GetCurrentThreadId();
   desk->m_window = nullptr;
   desk->m_foregroundWindow = nullptr;
+  desk->m_lowLevel = false;
   if (desk->m_desk != nullptr && SetThreadDesktop(desk->m_desk) != 0) {
     // create a message queue
     PeekMessage(&msg, nullptr, 0, 0, PM_NOREMOVE);
@@ -709,6 +711,15 @@ void MSWindowsDesks::deskThread(const void *vdesk)
         // should never activate.
         if (desk->m_window)
           EnableWindow(desk->m_window, desk->m_lowLevel ? FALSE : TRUE);
+      }
+      if (desk->m_window != nullptr && !desk->m_lowLevel && pasteObserver == nullptr) {
+        pasteObserver = MSWindowsHook::installPasteObserver();
+        if (pasteObserver == nullptr) {
+          LOG_WARN("failed to observe clipboard paste shortcuts: %lu", GetLastError());
+        }
+      } else if (desk->m_lowLevel && pasteObserver != nullptr) {
+        UnhookWindowsHookEx(pasteObserver);
+        pasteObserver = nullptr;
       }
       break;
 
@@ -789,6 +800,9 @@ void MSWindowsDesks::deskThread(const void *vdesk)
   }
 
   // clean up
+  if (pasteObserver != nullptr) {
+    UnhookWindowsHookEx(pasteObserver);
+  }
   deskEnter(desk);
   if (desk->m_window != nullptr) {
     DestroyWindow(desk->m_window);

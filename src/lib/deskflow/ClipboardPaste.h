@@ -12,6 +12,7 @@
 #include "deskflow/OptionTypes.h"
 
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,7 @@ class Clipboard;
 class IEventQueue;
 struct ClipboardMediaSource;
 struct ClipboardMediaContents;
+using ClipboardPasteCompletion = std::function<void(std::shared_ptr<const ClipboardMediaContents>)>;
 
 struct ClipboardLimits
 {
@@ -63,7 +65,7 @@ private:
 class ClipboardPasteRequest
 {
 public:
-  explicit ClipboardPasteRequest(uint32_t token);
+  explicit ClipboardPasteRequest(uint32_t token, ClipboardPasteCompletion completion = {});
   uint32_t token() const;
   uint32_t id() const;
   bool expired() const;
@@ -77,6 +79,7 @@ private:
   std::condition_variable m_ready;
   bool m_done = false;
   std::shared_ptr<const ClipboardMediaContents> m_data;
+  ClipboardPasteCompletion m_completion;
 };
 
 struct ClipboardPasteEvent : EventData
@@ -93,8 +96,10 @@ public:
   void close();
   bool active();
   std::shared_ptr<const ClipboardMediaContents> fetch(uint32_t token);
+  void request(uint32_t token, ClipboardPasteCompletion completion);
 
 private:
+  void post(const std::shared_ptr<ClipboardPasteRequest> &request);
   std::mutex m_mutex;
   IEventQueue *m_events;
   void *m_target;

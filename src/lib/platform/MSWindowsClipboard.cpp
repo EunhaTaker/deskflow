@@ -21,12 +21,45 @@
 #include <QScopeGuard>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 namespace {
 
 using Format = IClipboard::Format;
 
 std::atomic<HWND> offerWindow = nullptr;
+
+std::mutex pasteMutex;
+uint32_t pasteOffer = 0;
+ULONGLONG pasteDeadline = 0;
+DWORD pasteProcess = 0;
+
+void resetPasteIntent(uint32_t offer)
+{
+  const std::scoped_lock lock(pasteMutex);
+  pasteOffer = offer;
+  pasteDeadline = 0;
+  pasteProcess = 0;
+}
+
+bool takePasteIntent(uint32_t offer)
+{
+  const std::scoped_lock lock(pasteMutex);
+  if (offer != pasteOffer || pasteDeadline == 0 || GetTickCount64() > pasteDeadline) {
+    return false;
+  }
+  // A reader can open the clipboard without a window. Bound readers must
+  // belong to the process that received the shortcut.
+  if (const HWND reader = GetOpenClipboardWindow(); reader != nullptr && pasteProcess != 0) {
+    DWORD process = 0;
+    GetWindowThreadProcessId(reader, &process);
+    if (process != pasteProcess) {
+      return false;
+    }
+  }
+  pasteDeadline = 0;
+  return true;
+}
 
 class ClipboardOwner : public QObject
 {
@@ -51,6 +84,7 @@ public:
       DestroyWindow(m_window);
     }
     offerWindow = nullptr;
+    resetPasteIntent(0);
   }
 
   void publish(ClipboardOffer offer, DWORD sequence, const std::string &text, const std::string &html,
@@ -68,6 +102,7 @@ public:
       return;
     }
     m_offer = offer;
+    resetPasteIntent(offer.token);
     m_endpoint = endpoint;
     m_content.reset();
     m_fileStorage.reset();
@@ -90,6 +125,7 @@ private:
     }
     if (owner && message == WM_DESTROYCLIPBOARD) {
       owner->m_offer = {};
+      resetPasteIntent(0);
       owner->m_endpoint.reset();
       owner->m_content.reset();
       owner->m_fileStorage.reset();
@@ -105,6 +141,9 @@ private:
       return;
     }
     if (!m_content) {
+      if (!takePasteIntent(m_offer.token)) {
+        return;
+      }
       const auto media = m_endpoint->fetch(m_offer.token);
       if (!media) {
         return;
@@ -222,6 +261,17 @@ bool MSWindowsClipboard::ownsOffer()
 {
   const HWND window = offerWindow.load();
   return window != nullptr && GetClipboardOwner() == window;
+}
+
+void MSWindowsClipboard::notifyPasteShortcut()
+{
+  constexpr ULONGLONG pasteWindowMs = 2000;
+  const std::scoped_lock lock(pasteMutex);
+  if (pasteOffer != 0 && ownsOffer()) {
+    pasteProcess = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pasteProcess);
+    pasteDeadline = GetTickCount64() + pasteWindowMs;
+  }
 }
 
 void MSWindowsClipboard::advertise(ClipboardOffer offer) const

@@ -19,6 +19,7 @@
 #include <mach/mach_interface.h>
 #include <mach/mach_port.h>
 
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <memory>
@@ -42,6 +43,7 @@ class Thread;
 class OSXKeyState;
 class OSXScreenSaver;
 class ClipboardPasteEndpoint;
+struct OSXClipboardOffer;
 class IEventQueue;
 class Mutex;
 
@@ -82,6 +84,10 @@ public:
   void fakeMouseMove(int32_t x, int32_t y) override;
   void fakeMouseRelativeMove(int32_t dx, int32_t dy) const override;
   void fakeMouseWheel(ScrollDelta delta) const override;
+  void fakeKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang) override;
+  bool fakeKeyRepeat(KeyID id, KeyModifierMask mask, int32_t count, KeyButton button, const std::string &lang) override;
+  bool fakeKeyUp(KeyButton button) override;
+  void fakeAllKeysUp() override;
 
   // IPlatformComputer overrides
   void enable() override;
@@ -117,6 +123,8 @@ private:
   void sendEvent(EventTypes type, void * = nullptr) const;
   void sendClipboardEvent(EventTypes type, ClipboardID id) const;
   bool snapshotClipboardFilePaths() const;
+  bool interceptPasteShortcut(CGEventType type, CGEventRef event);
+  void clearClipboardOffer();
 
   // message handlers
   bool onMouseMove(CGEventRef event);
@@ -165,6 +173,7 @@ private:
   void handleConfirmSleep(const Event &event);
 
   bool checkAXPermissions();
+  void restoreEventTap();
 
   // global hotkey operating mode
   static bool isGlobalHotKeyOperatingModeAvailable();
@@ -228,7 +237,7 @@ private:
   bool m_isPrimary;
 
   // true if mouse has entered the screen
-  bool m_isOnComputer;
+  std::atomic<bool> m_isOnComputer;
 
   // the display
   CGDirectDisplayID m_displayID;
@@ -264,7 +273,9 @@ private:
   // clipboards
   OSXClipboard m_pasteboard;
   std::shared_ptr<ClipboardPasteEndpoint> m_clipboardPasteEndpoint;
-  bool m_hasClipboardOffer = false;
+  std::shared_ptr<OSXClipboardOffer> m_clipboardOffer;
+  std::optional<CGKeyCode> m_localPasteKey;
+  std::optional<KeyButton> m_forwardedPasteButton;
   using ClipboardFilesRevision = std::pair<int64_t, qsizetype>;
   bool m_clipboardSharingEnabled = true;
   qsizetype m_clipboardFileLimit = 0;

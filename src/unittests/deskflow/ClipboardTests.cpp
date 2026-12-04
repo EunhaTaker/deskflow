@@ -7,6 +7,7 @@
  */
 
 #include "ClipboardTests.h"
+#include "MockEventQueue.h"
 #include "common/ClipboardFiles.h"
 #include "deskflow/ClipboardMedia.h"
 
@@ -379,6 +380,47 @@ void ClipboardTests::enforcesSeparatePasteLimits()
   QCOMPARE(largeCopy.size(), largeFileSize);
   QVERIFY(largeCopy.seek(largeFileSize - 1));
   QCOMPARE(largeCopy.read(1), QByteArray("x"));
+}
+
+void ClipboardTests::completesExplicitPasteRequests()
+{
+  class PasteEventQueue : public MockEventQueue
+  {
+  public:
+    void addEvent(Event &&event) override
+    {
+      const auto *data = static_cast<const ClipboardPasteEvent *>(event.getDataObject());
+      postedRequest = data->request;
+      Event::deleteData(event);
+    }
+
+    std::shared_ptr<ClipboardPasteRequest> postedRequest;
+  } events;
+
+  ClipboardPasteEndpoint endpoint(&events, this);
+  int cancelled = 0;
+  endpoint.request(1, [&](const auto &data) { cancelled += !data; });
+  const auto earlierRequest = events.postedRequest;
+  QCOMPARE(earlierRequest->token(), 1u);
+  QCOMPARE(cancelled, 0);
+
+  auto contents = std::make_shared<ClipboardMediaContents>();
+  int received = 0;
+  endpoint.request(2, [&](const auto &data) { received += data == contents; });
+  QCOMPARE(cancelled, 1);
+  QVERIFY(earlierRequest->expired());
+  QCOMPARE(events.postedRequest->token(), 2u);
+  QCOMPARE(received, 0);
+  events.postedRequest->complete(contents);
+  events.postedRequest->complete(contents);
+  QCOMPARE(received, 1);
+
+  endpoint.request(3, [&](const auto &data) { cancelled += !data; });
+  endpoint.close();
+  QCOMPARE(cancelled, 2);
+  endpoint.request(4, [&](const auto &data) { cancelled += !data; });
+  QCOMPARE(cancelled, 3);
+  QCOMPARE(events.postedRequest->token(), 3u);
 }
 
 QTEST_MAIN(ClipboardTests)

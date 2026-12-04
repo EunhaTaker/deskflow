@@ -68,6 +68,7 @@ public:
   static bool getPhysicalKeyState(BYTE keys[kVirtualKeyCount]);
 
   static EHookResult install();
+  static HHOOK installPasteObserver();
 
   static int uninstall();
 

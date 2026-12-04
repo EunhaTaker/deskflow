@@ -63,6 +63,7 @@ public:
   void setFacade(IMSWindowsClipboardFacade &facade);
   static void installOffer(const IClipboard *, ClipboardOffer, std::shared_ptr<ClipboardPasteEndpoint>);
   static bool ownsOffer();
+  static void notifyPasteShortcut();
   void advertise(ClipboardOffer) const;
   void render(UINT, const Clipboard &) const;
 

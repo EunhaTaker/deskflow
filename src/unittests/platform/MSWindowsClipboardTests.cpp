@@ -318,13 +318,29 @@ void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt()
   QCOMPARE(requests.load(), 0);
 
   QProcess reader;
-  reader.start(QCoreApplication::applicationFilePath(),
-               {QStringLiteral("--read-deferred-clipboard"), files ? QStringLiteral("files") : QStringLiteral("png")});
+  const QStringList arguments{
+      QStringLiteral("--read-deferred-clipboard"), files ? QStringLiteral("files") : QStringLiteral("png")
+  };
+  reader.start(QCoreApplication::applicationFilePath(), arguments);
+  QVERIFY(reader.waitForStarted());
+  QTRY_COMPARE(reader.state(), QProcess::NotRunning);
+  QCOMPARE(reader.exitCode(), 2);
+  QCOMPARE(requests.load(), 0);
+  QVERIFY(IsClipboardFormatAvailable(format));
+
+  MSWindowsClipboard::notifyPasteShortcut();
+  reader.start(QCoreApplication::applicationFilePath(), arguments);
   QVERIFY(reader.waitForStarted());
   QTRY_COMPARE(reader.state(), QProcess::NotRunning);
   QVERIFY2(reader.exitCode() == 0, reader.readAllStandardError().constData());
   QCOMPARE(requests.load(), 1);
   QCOMPARE(reader.readAllStandardOutput().toStdString(), expected);
+
+  reader.start(QCoreApplication::applicationFilePath(), arguments);
+  QVERIFY(reader.waitForStarted());
+  QTRY_COMPARE(reader.state(), QProcess::NotRunning);
+  QVERIFY2(reader.exitCode() == 0, reader.readAllStandardError().constData());
+  QCOMPARE(requests.load(), 1);
 
   if (files) {
     const auto path = media->paths.front();
