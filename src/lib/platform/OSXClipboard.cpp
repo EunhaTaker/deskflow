@@ -26,6 +26,7 @@
 namespace {
 
 using FileUrlData = std::unique_ptr<const __CFData, decltype(&CFRelease)>;
+using NativeFileUrl = std::unique_ptr<const __CFURL, decltype(&CFRelease)>;
 
 bool hasFileUrl(PasteboardRef pasteboard, PasteboardItemID item)
 {
@@ -371,6 +372,20 @@ QList<QString> OSXClipboard::filePaths() const
       return {};
     }
     url.setHost(QString{});
+
+    // Finder can put a file reference URL on the pasteboard instead of a filesystem path.
+    const NativeFileUrl nativeUrl(url.toCFURL(), &CFRelease);
+    if (!nativeUrl) {
+      return {};
+    }
+    if (CFURLIsFileReferenceURL(nativeUrl.get())) {
+      const NativeFileUrl pathUrl(CFURLCreateFilePathURL(kCFAllocatorDefault, nativeUrl.get(), nullptr), &CFRelease);
+      if (!pathUrl) {
+        return {};
+      }
+      url = QUrl::fromCFURL(pathUrl.get());
+    }
+
     const auto path = url.toLocalFile();
     if (!path.startsWith(QLatin1Char('/'))) {
       return {};

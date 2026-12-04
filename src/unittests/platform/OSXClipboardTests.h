@@ -18,6 +18,7 @@ private Q_SLOTS:
   void preservesEncodedPng();
 
   void roundTripsFilesAndFolderAsNativeUrls();
+  void resolvesNativeFileReferenceUrls();
 
 private:
   Log m_log;

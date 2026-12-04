@@ -14,7 +14,11 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QUrl>
+#include <cstdint>
 
 void OSXClipboardTests::open()
 {
@@ -88,6 +92,63 @@ void OSXClipboardTests::roundTripsFilesAndFolderAsNativeUrls()
   QVERIFY(QDir(pastedPaths.back()).exists(QStringLiteral("empty")));
   QCOMPARE(reader.get(IClipboard::Format::Files), packed);
   QVERIFY(reader.empty());
+}
+
+void OSXClipboardTests::resolvesNativeFileReferenceUrls()
+{
+  QTemporaryDir folder;
+  QVERIFY(folder.isValid());
+  const QList<QString> sourcePaths{
+      folder.filePath(QStringLiteral("file with spaces.txt")),
+      folder.filePath(QStringLiteral("folder-\u6d4b\u8bd5")),
+  };
+  QFile file(sourcePaths.front());
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  QCOMPARE(file.write("clipboard file"), qint64{14});
+  file.close();
+  QVERIFY(QDir(sourcePaths.back()).mkpath(QStringLiteral("empty")));
+
+  PasteboardRef pasteboard = nullptr;
+  QCOMPARE(PasteboardCreate(kPasteboardClipboard, &pasteboard), noErr);
+  const auto clearPasteboard = qScopeGuard([pasteboard] {
+    PasteboardClear(pasteboard);
+    CFRelease(pasteboard);
+  });
+  QCOMPARE(PasteboardClear(pasteboard), noErr);
+
+  for (qsizetype index = 0; index < sourcePaths.size(); ++index) {
+    const auto pathUrl = QUrl::fromLocalFile(sourcePaths.at(index)).toCFURL();
+    QVERIFY(pathUrl);
+    const auto releasePathUrl = qScopeGuard([pathUrl] { CFRelease(pathUrl); });
+    const auto referenceUrl = CFURLCreateFileReferenceURL(kCFAllocatorDefault, pathUrl, nullptr);
+    QVERIFY(referenceUrl);
+    const auto releaseReferenceUrl = qScopeGuard([referenceUrl] { CFRelease(referenceUrl); });
+    QVERIFY(CFURLIsFileReferenceURL(referenceUrl));
+
+    const auto data = CFURLCreateData(kCFAllocatorDefault, referenceUrl, kCFStringEncodingUTF8, false);
+    QVERIFY(data);
+    const auto releaseData = qScopeGuard([data] { CFRelease(data); });
+    const QByteArrayView encoded(
+        reinterpret_cast<const char *>(CFDataGetBytePtr(data)), CFDataGetLength(data)
+    );
+    QVERIFY(encoded.startsWith("file:///.file/id="));
+    const auto item = reinterpret_cast<PasteboardItemID>(static_cast<std::uintptr_t>(index + 1));
+    QCOMPARE(PasteboardPutItemFlavor(pasteboard, item, CFSTR("public.file-url"), data, kPasteboardFlavorNoFlags), noErr);
+  }
+
+  constexpr qsizetype byteLimit = 4096;
+  OSXClipboard reader(byteLimit);
+  QVERIFY(reader.hasFileUrls());
+  const auto paths = reader.filePaths();
+  QCOMPARE(paths.size(), sourcePaths.size());
+  for (qsizetype index = 0; index < paths.size(); ++index) {
+    const auto filePath = QFileInfo(paths.at(index)).canonicalFilePath();
+    QVERIFY(!filePath.isEmpty());
+    QCOMPARE(filePath, QFileInfo(sourcePaths.at(index)).canonicalFilePath());
+  }
+  const auto packed = ClipboardFiles::pack(sourcePaths, byteLimit);
+  QVERIFY(!packed.empty());
+  QCOMPARE(reader.get(IClipboard::Format::Files), packed);
 }
 
 QTEST_MAIN(OSXClipboardTests)
