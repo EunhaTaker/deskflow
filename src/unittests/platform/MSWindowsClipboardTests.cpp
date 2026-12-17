@@ -17,6 +17,7 @@
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFiles.h"
 
+#include <QDeadlineTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -324,7 +325,7 @@ void MSWindowsClipboardTests::requestsMediaWhenAnotherProcessReadsIt()
   reader.start(QCoreApplication::applicationFilePath(), arguments);
   QVERIFY(reader.waitForStarted());
   QTRY_COMPARE(reader.state(), QProcess::NotRunning);
-  QCOMPARE(reader.exitCode(), 2);
+  QVERIFY2(reader.exitCode() == 2, reader.readAllStandardError().constData());
   QCOMPARE(requests.load(), 0);
   QVERIFY(IsClipboardFormatAvailable(format));
 
@@ -358,9 +359,14 @@ int main(int argc, char **argv)
 {
   if (argc == 3 && std::string_view(argv[1]) == "--read-deferred-clipboard") {
     const bool files = std::string_view(argv[2]) == "files";
-    if (!OpenClipboard(nullptr)) {
-      std::fprintf(stderr, "OpenClipboard: %lu\n", GetLastError());
-      return 1;
+    const QDeadlineTimer deadline(1000);
+    while (!OpenClipboard(nullptr)) {
+      const DWORD error = GetLastError();
+      if (error != ERROR_ACCESS_DENIED || deadline.hasExpired()) {
+        std::fprintf(stderr, "OpenClipboard: %lu\n", error);
+        return 1;
+      }
+      Sleep(10);
     }
     const auto close = qScopeGuard([] { CloseClipboard(); });
     const auto handle = GetClipboardData(files ? CF_HDROP : RegisterClipboardFormatW(L"PNG"));
